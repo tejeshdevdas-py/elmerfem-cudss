@@ -308,6 +308,7 @@ IF(WITH_CUDSS)
   SET(COMPILE_CUDSS_COMMLAYER TRUE CACHE BOOL "Compile cuDSS communication layer library. Not required if the cuDSS supplied one works.")
 
   IF(COMPILE_CUDSS_COMMLAYER)
+    FIND_PACKAGE(CUDAToolkit REQUIRED) # provides CUDA::cudart
     SET(CUDSS_COMMLAYER_SRC_MPI "${CUDSS_INCLUDE_DIR}/../src/cudss_commlayer_openmpi.cu" CACHE FILEPATH "Source file for the cuDSS MPI communication layer.")
     include(CheckLanguage)
     check_language(CUDA)
