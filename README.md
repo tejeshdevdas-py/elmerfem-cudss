@@ -9,7 +9,7 @@
 [![License: GPL v2+](https://img.shields.io/badge/license-GPL--2.0%2B-blue)](LICENSE.md)
 [![Library: LGPL v2.1](https://img.shields.io/badge/solver%20library-LGPL--2.1-blue)](license_texts/ElmerLicensePolicy.md)
 [![Forked from: TRAFOLO/elmerfem](https://img.shields.io/badge/forked%20from-TRAFOLO%2Felmerfem-555)](https://github.com/TRAFOLO/elmerfem)
-[![Status: experimental](https://img.shields.io/badge/cuDSS%20branch-experimental-orange)](https://github.com/tejeshdevdas-py/elmerfem/tree/cudss-single-gpu)
+[![Status: experimental](https://img.shields.io/badge/cuDSS%20branch-experimental-orange)](https://github.com/tejeshdevdas-py/elmerfem-cudss/tree/cudss-single-gpu)
 [![DOI](https://img.shields.io/badge/DOI-10.5281%2Fzenodo.7892181-555)](https://doi.org/10.5281/zenodo.7892181)
 
 [What's new](#whats-new-in-this-fork) ·
@@ -39,7 +39,7 @@ serves all processes.
 
 > [!IMPORTANT]
 > The new code is on the branch
-> [`cudss-single-gpu`](https://github.com/tejeshdevdas-py/elmerfem/tree/cudss-single-gpu). It is
+> [`cudss-single-gpu`](https://github.com/tejeshdevdas-py/elmerfem-cudss/tree/cudss-single-gpu). It is
 > experimental and not merged into `trafolo`.
 
 | | TRAFOLO/elmerfem | This fork |
@@ -116,8 +116,8 @@ For cuDSS you also need the [cuDSS package](https://developer.nvidia.com/cudss) 
 with its headers.
 
 ```bash
-git clone --branch cudss-single-gpu https://github.com/tejeshdevdas-py/elmerfem.git
-cd elmerfem
+git clone --branch cudss-single-gpu https://github.com/tejeshdevdas-py/elmerfem-cudss.git
+cd elmerfem-cudss
 cmake -S . -B build -DWITH_MPI=ON -DCMAKE_INSTALL_PREFIX="$PWD/install" \
       -DWITH_CUDSS=ON -DCOMPILE_CUDSS_COMMLAYER=FALSE -DCUDSS_ROOT=/path/to/cudss
 cmake --build build -j
