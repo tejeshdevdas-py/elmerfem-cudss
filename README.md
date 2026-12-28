@@ -100,6 +100,8 @@ cuDSS reads four MUMPS keywords: the two above, `Mumps Refinement Max Iterations
 ### Known limits
 
 - Tested on Windows with one GPU. Linux, macOS and the multi-GPU mode are untested with these changes.
+- Built only with `COMPILE_CUDSS_COMMLAYER=FALSE`, as in the build steps below. The default, `TRUE`, also
+  builds the multi-GPU communication layer. It needs a CUDA compiler and is untested.
 - The whole matrix has to fit in the memory of one GPU, together with its factors.
 - `Mumps Regularize Nodal Dofs = False` is not supported with cuDSS.
 - 1495 of 1505 regression tests pass. The other 10 fail in the same way without the solver changes.
