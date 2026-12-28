@@ -2,16 +2,18 @@
 
 <img src="logos/ElmerLogoPlain128x128.png" alt="Elmer logo" width="96">
 
-# Elmer FEM, TRAFOLO fork
+# Elmer FEM with single-GPU cuDSS
 
-**Open-source multiphysics finite elements, extended for transformers, inductors and chokes.**
+**A development fork of [TRAFOLO/elmerfem](https://github.com/TRAFOLO/elmerfem) that solves large magnetic models on one NVIDIA GPU.**
 
 [![License: GPL v2+](https://img.shields.io/badge/license-GPL--2.0%2B-blue)](LICENSE.md)
 [![Library: LGPL v2.1](https://img.shields.io/badge/solver%20library-LGPL--2.1-blue)](license_texts/ElmerLicensePolicy.md)
-[![Upstream: ElmerCSC/elmerfem](https://img.shields.io/badge/upstream-ElmerCSC%2Felmerfem-555)](https://github.com/ElmerCSC/elmerfem)
+[![Forked from: TRAFOLO/elmerfem](https://img.shields.io/badge/forked%20from-TRAFOLO%2Felmerfem-555)](https://github.com/TRAFOLO/elmerfem)
+[![Status: experimental](https://img.shields.io/badge/cuDSS%20branch-experimental-orange)](https://github.com/tejeshdevdas-py/elmerfem/tree/cudss-single-gpu)
 [![DOI](https://img.shields.io/badge/DOI-10.5281%2Fzenodo.7892181-555)](https://doi.org/10.5281/zenodo.7892181)
 
-[What the fork adds](#what-the-fork-adds) ·
+[What's new](#whats-new-in-this-fork) ·
+[Results](#results) ·
 [Get started](#get-started) ·
 [Tests](#tests) ·
 [Documentation](#documentation) ·
@@ -26,56 +28,107 @@ method: electromagnetics, heat transfer, fluid dynamics, structural mechanics an
 them, from a PC to a parallel cluster. It is developed mainly at
 [CSC – IT Center for Science](https://research.csc.fi/service/elmer/), Finland.
 
-This repository is [TRAFOLO](https://trafolo.eu)'s fork. It is the solver source for the TRAFOLO
-applications and follows upstream `devel`. The working branch is `trafolo`.
+[TRAFOLO](https://trafolo.eu) maintains a fork of Elmer for transformers, inductors and chokes. This
+repository starts from that fork and adds the work below.
 
-> [!NOTE]
-> Looking for Elmer itself, its GUI or its installers? Go to
-> [ElmerCSC/elmerfem](https://github.com/ElmerCSC/elmerfem).
+## What's new in this fork
 
-## What the fork adds
+Elmer already had an interface to [cuDSS](https://developer.nvidia.com/cudss), NVIDIA's direct solver
+for sparse matrices. In parallel runs it was designed for one GPU per MPI process. Here, one GPU
+serves all processes.
 
-| Area | Additions |
+> [!IMPORTANT]
+> The new code is on the branch
+> [`cudss-single-gpu`](https://github.com/tejeshdevdas-py/elmerfem/tree/cudss-single-gpu). It is
+> experimental and not merged into `trafolo`.
+
+| | TRAFOLO/elmerfem | This fork |
+|---|---|---|
+| **Parallel cuDSS runs** | Designed for one GPU per process | One GPU in total: the matrix is gathered on the first process |
+| **A-V systems without a gauge** | No regularization with cuDSS | Diagonal regularization, then iterative refinement on the original matrix |
+| **Exact zeros in the matrix** | Sent to the GPU | Left out with `Mumps Drop Zeros` |
+| **Nonlinear iterations** | New analysis when the matrix is rebuilt | In parallel runs, analysis reused while the sparsity pattern stays the same |
+| **Analysis on the CPU** | Threading not set up | Several threads, if the cuDSS threading library is available |
+| **Build** | Needs the CUDA toolkit package | Needs it only for the multi-GPU communication layer |
+
+Everything else is the same as in TRAFOLO's fork: foil and flat wire coils, winding homogenization,
+diodes and switches, laminated cores, MUMPS and heat transfer. See
+[README-TRAFOLO.md](README-TRAFOLO.md) for that list.
+
+## Results
+
+Time for the complete run in seconds, with 4 processes. Median of 3 runs.
+
+| Model | Elements | Iterative | MUMPS | cuDSS |
+|---|--:|--:|--:|--:|
+| Two-limb inductor, harmonic | 335,000 | – | 209.9 | **142.2** |
+| Differential mode choke, harmonic | 161,000 | **13.9** | 24.0 | 15.7 |
+| Foil winding with busbars, harmonic | 123,000 | – | 20.5 | **18.7** |
+| Planar inductor, harmonic | 92,000 | – | 7.8 | **6.4** |
+| Three-phase inductor, harmonic, nonlinear | 50,000 | **22.0** | 33.6 | 26.1 |
+| Flyback transformer, transient | 31,000 | 50.0 | 157.8 | **49.7** |
+| Toroidal inductor, harmonic | 15,000 | **1.2** | 1.6 | 1.6 |
+
+- **When it helps:** large models that need a direct solver. Where the iterative solver converges
+  well, it is as fast or faster.
+- **Accuracy:** cuDSS and MUMPS agree to within 1e-6 on circuit values, energies and losses.
+- **GPU memory:** the largest model used about 6.5 GB.
+- **Not firm:** the foil winding, where the MUMPS and cuDSS times overlap from run to run.
+
+Measured on a Ryzen 9 7950X with an RTX 5060 Ti 16 GB, Windows 11, MUMPS 4.10.0 and cuDSS 1.0.0.
+Other programs were running. "–" means the iterative solver was not tried.
+
+### Use cuDSS in a case
+
+```
+Linear System Solver = Direct
+Linear System Direct Method = cudss
+Mumps Diagonal Regularization = Real 1e-10
+Mumps Drop Zeros = Logical True
+Use Tree Gauge = Logical False
+```
+
+cuDSS reads four MUMPS keywords: the two above, `Mumps Refinement Max Iterations` and
+`Mumps Refinement Tolerance`. It ignores the others.
+
+| Environment variable | Effect |
 |---|---|
-| **Windings** | Foil and flat wire coils (`Coil Type = foil sheet`, `flat wire`), transient homogenization of stranded and litz windings, closed coils |
-| **Circuits** | Diodes, Zener clamps, PWM switches and solution-dependent resistances in transient circuits |
-| **Cores** | Laminate stack model for harmonic and transient A-V, transient core loss with GSE and iGSE |
-| **Linear solvers** | MUMPS for A-V systems without a gauge: diagonal regularization, iterative refinement, choice of ordering |
-| **Heat** | Convection coefficients that depend on temperature (`htc_udf`), additions for conjugate heat transfer |
-| **Reliability** | Failed runs that report failure, fixes for Windows paths and formatted output |
+| `CUDSS_THREADING_LIB` | Path of the cuDSS threading library. Turns on several threads for the analysis |
+| `ELMER_CUDSS_THREADS` | Number of those threads. Default: the number of processes |
+| `ELMER_CUDSS_MGMN` | Set it to use the multi-GPU mode, with one GPU per process |
 
-[**README-TRAFOLO.md**](README-TRAFOLO.md) describes every change with its keywords, limits and tests.
+### Known limits
+
+- Tested on Windows with one GPU. Linux, macOS and the multi-GPU mode are untested with these changes.
+- The whole matrix has to fit in the memory of one GPU, together with its factors.
+- `Mumps Regularize Nodal Dofs = False` is not supported with cuDSS.
+- 1495 of 1505 regression tests pass. The other 10 fail in the same way without the solver changes.
+- cuDSS is proprietary NVIDIA software. Check its licence against the GPL before you distribute a build.
 
 ## Get started
 
 ### Build from source
 
 You need CMake, a C/C++ compiler and gfortran 7 or newer, BLAS/LAPACK, and MPI for parallel runs.
+For cuDSS you also need the [cuDSS package](https://developer.nvidia.com/cudss) and the CUDA runtime
+with its headers.
 
 ```bash
-git clone --branch trafolo https://github.com/TRAFOLO/elmerfem.git
+git clone --branch cudss-single-gpu https://github.com/tejeshdevdas-py/elmerfem.git
 cd elmerfem
-cmake -S . -B build -DWITH_MPI=ON -DCMAKE_INSTALL_PREFIX="$PWD/install"
+cmake -S . -B build -DWITH_MPI=ON -DCMAKE_INSTALL_PREFIX="$PWD/install" \
+      -DWITH_CUDSS=ON -DCOMPILE_CUDSS_COMMLAYER=FALSE -DCUDSS_ROOT=/path/to/cudss
 cmake --build build -j
 cmake --install build
 ```
+
+To build without cuDSS, leave out `-DWITH_CUDSS=ON` and the two options after it.
 
 Instructions for each platform:
 [Ubuntu](compilation_instructions/Ubuntu.md) ·
 [Windows (MSYS2)](compilation_instructions/Windows-msys2.md) ·
 [macOS](compilation_instructions/macOS.md) ·
 [Nix](compilation_instructions/nix.md)
-
-### Build the TRAFOLO bundle (Windows)
-
-One script builds, checks and packages the solver bundle that ships with TRAFOLO:
-
-```bash
-bash build_all.sh
-```
-
-Read [Building the distributed bundle](README-TRAFOLO.md#building-the-distributed-bundle) first. It
-lists the required setup and the folders the script writes to.
 
 ### Run a case
 
@@ -96,26 +149,26 @@ The folders in [`fem/tests`](fem/tests) are small working examples for most feat
 cd build
 ctest -L quick          # fast tests only
 ctest -LE slow -j 4     # everything except the slow tests
+ctest -L cudss          # cuDSS tests, in a build with cuDSS
 ```
 
-Each test compares its result with a stored reference value. `run_gates.sh` runs the extra checks
-that a TRAFOLO bundle has to pass.
+Each test compares its result with a stored reference value.
 
 ## Repository layout
 
 | Path | Contents |
 |---|---|
-| [`fem/src`](fem/src) | ElmerSolver library |
+| [`fem/src`](fem/src) | ElmerSolver library. The cuDSS code is in `SolveCUDSS.c` and `DirectSolve.F90` |
 | [`fem/src/modules`](fem/src/modules) | Physics and post-processing solvers |
 | [`fem/tests`](fem/tests) | Regression tests |
 | [`elmergrid`](elmergrid) | Mesh generation, conversion and partitioning |
 | [`mumps410`](mumps410) | Build of the public-domain MUMPS 4.10.0 |
-| [`trafolo_bundle`](trafolo_bundle) | Licences and validation cases of the bundle |
+| [`trafolo_bundle`](trafolo_bundle) | Licences and validation cases of the TRAFOLO bundle |
 
 ## Documentation
 
 - [Elmer manuals and tutorials](https://www.nic.funet.fi/pub/sci/physics/elmer/doc/) (PDF)
-- [Changes in this fork](README-TRAFOLO.md)
+- [Changes in TRAFOLO's fork](README-TRAFOLO.md)
 - [Elmer forum](https://www.elmerfem.org/forum/) for questions about Elmer in general
 - [Elmer/Ice](https://elmerice.elmerfem.org) for ice-sheet and glacier modelling
 
@@ -123,9 +176,11 @@ that a TRAFOLO bundle has to pass.
 
 Read [CONTRIBUTING.md](CONTRIBUTING.md) and the [code of conduct](CODE_OF_CONDUCT.md).
 
-- Problem in something this fork adds: open an issue, or a pull request against `trafolo`.
-- Problem in Elmer itself: report it [upstream](https://github.com/ElmerCSC/elmerfem/issues), so that
-  every Elmer user gets the fix.
+- Single-GPU cuDSS: open a pull request here, against `cudss-single-gpu`.
+- Windings, circuits and other TRAFOLO features: go to
+  [TRAFOLO/elmerfem](https://github.com/TRAFOLO/elmerfem).
+- Elmer itself: report it [upstream](https://github.com/ElmerCSC/elmerfem/issues), so that every Elmer
+  user gets the fix.
 
 This repository is public. Leave customer data and unpublished designs out of issues, tests and commits.
 
@@ -138,4 +193,4 @@ Use the metadata in [CITATION.cff](CITATION.cff) or the DOI
 
 Same as upstream: GPL-2.0 or later, with the ElmerSolver library under LGPL-2.1. See
 [LICENSE.md](LICENSE.md) and the [Elmer licensing policy](license_texts/ElmerLicensePolicy.md).
-Elmer is the work of CSC and many contributors. TRAFOLO maintains this fork.
+Elmer is the work of CSC and many contributors, and TRAFOLO maintains the fork this one is based on.
