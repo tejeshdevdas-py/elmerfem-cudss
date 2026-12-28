@@ -735,6 +735,12 @@ CONTAINS
         INTEGER(KIND=AddrInt) :: cudss
      END SUBROUTINE cudss_zsolve
 
+     SUBROUTINE cudss_options(regul,maxit,tol,dropzeros) BIND(c,NAME="cudss_options")
+        USE Types
+        REAL(KIND=dp) :: regul, tol
+        INTEGER :: maxit, dropzeros
+     END SUBROUTINE cudss_options
+
      SUBROUTINE cudss_ffree(cudss) BIND(c,NAME="cudss_ffree")
         USE Types
         INTEGER(KIND=AddrInt) :: cudss
@@ -750,6 +756,8 @@ CONTAINS
   REAL(KIND=dp), ALLOCATABLE, TARGET :: TVals(:)
   INTEGER, ALLOCATABLE :: ZRows(:), ZCols(:)
   COMPLEX(KIND=dp), ALLOCATABLE :: ZVals(:), zb(:), zx(:)
+  REAL(KIND=dp) :: Regul, RefTol
+  INTEGER :: RefMax, DropZeros
 
   IF ( PRESENT(Free_Fact) ) THEN
     IF ( Free_Fact ) THEN
@@ -760,6 +768,21 @@ CONTAINS
       RETURN
     END IF
   END IF
+
+  ! The gauge regularization of the A-V system: same keywords as MUMPS.
+  Regul = ListGetConstReal( Solver % Values, 'Mumps Diagonal Regularization', Found )
+  IF ( .NOT. Found ) Regul = 0.0_dp
+  IF ( .NOT. ListGetLogical( Solver % Values, 'Mumps Regularize Nodal Dofs', Found ) .AND. Found ) &
+      CALL Warn('CUDSS_SolveSystem','"Mumps Regularize Nodal Dofs = False" is not supported: all dofs are regularized')
+  RefMax = ListGetInteger( Solver % Values, 'Mumps Refinement Max Iterations', Found )
+  IF ( .NOT. Found ) RefMax = 10
+  RefTol = ListGetConstReal( Solver % Values, 'Mumps Refinement Tolerance', Found )
+  ! As with MUMPS the refinement runs until it no longer helps: stopping at the size of the
+  ! regularization leaves its error in the field energy (3e-5 for a small toroid).
+  IF ( .NOT. Found ) RefTol = 1.0e-15_dp
+  DropZeros = 0
+  IF ( ListGetLogical( Solver % Values, 'Mumps Drop Zeros', Found ) ) DropZeros = 1
+  CALL cudss_options( Regul, RefMax, RefTol, DropZeros )
 
   IF ( ParEnv % PEs > 1 ) THEN
 #ifdef HAVE_MPI
@@ -1051,7 +1074,8 @@ CONTAINS
       ! indices. This is where the shared interface rows are summed into their
       ! owner -- the clean partition does not overlap, so cuDSS does not sum.
       CALL CUDSS_AssembleOwnedRowsR( A, Owner, nOwnLoc, gStartLoc, &
-              Rloc, Cloc, Vloc, nnzLoc )
+              Rloc, Cloc, Vloc, nnzLoc, &
+              ListGetLogical( Solver % Values, 'Mumps Drop Zeros', Found ) )
       CALL MPI_ALLREDUCE( nnzLoc, nnzGlob, 1, MPI_INTEGER, MPI_SUM, A % Comm, ierr )
 
       CALL cudss_dfactorize_par( A % Cudss % Handle, nGlob, nnzGlob, nOwnLoc, nnzLoc, &
@@ -1216,7 +1240,8 @@ CONTAINS
       ! Assemble the owned scalar rows (real, summed), then pack the 2x2 blocks
       ! into a complex CSR of order nOwnC.
       CALL CUDSS_AssembleOwnedRowsR( A, Owner, nOwnLoc, gStartLoc, &
-              Rloc, Cloc, Vloc, nnzLoc )
+              Rloc, Cloc, Vloc, nnzLoc, &
+              ListGetLogical( Solver % Values, 'Mumps Drop Zeros', Found ) )
       CALL CUDSS_PackOwnedComplex( Rloc, Cloc, Vloc, nOwnC, &
               ZRloc, ZCloc, ZVloc, nnzLocC )
       DEALLOCATE( Rloc, Cloc, Vloc )
@@ -1395,13 +1420,14 @@ CONTAINS
 !> a clean CSR (global 1-based column indices, owned rows in global order).
 !------------------------------------------------------------------------------
   SUBROUTINE CUDSS_AssembleOwnedRowsR( A, Owner, nOwnLoc, gStartLoc, &
-             Rloc, Cloc, Vloc, nnzLoc )
+             Rloc, Cloc, Vloc, nnzLoc, DropZeros )
 !------------------------------------------------------------------------------
 #  if defined(ELMER_HAVE_MPI_MODULE)
     USE mpi
 #  endif
     TYPE(Matrix_t) :: A
     INTEGER :: Owner(:), nOwnLoc, gStartLoc, nnzLoc
+    LOGICAL :: DropZeros
     INTEGER, ALLOCATABLE :: Rloc(:), Cloc(:)
     REAL(KIND=dp), ALLOCATABLE :: Vloc(:)
 #  if defined(ELMER_HAVE_MPIF_HEADER)
@@ -1415,9 +1441,28 @@ CONTAINS
     INTEGER, ALLOCATABLE :: cnt(:), stageRow(:), stageCol(:)
     REAL(KIND=dp), ALLOCATABLE :: stageVal(:)
     REAL(KIND=dp) :: v
+    LOGICAL, ALLOCATABLE :: Keep(:)
 !------------------------------------------------------------------------------
     n   = A % NumberOfRows
     PEs = ParEnv % PEs
+
+    ! 'Mumps Drop Zeros': exact zeros are not sent at all (complex entries as whole pairs).
+    ALLOCATE( Keep(A % Rows(n+1)-1) )
+    Keep = .TRUE.
+    IF ( DropZeros ) THEN
+      DO i=1,n
+        IF ( A % Complex ) THEN
+          DO j=A % Rows(i), A % Rows(i+1)-1, 2
+            IF ( A % Values(j) == 0.0_dp .AND. A % Values(j+1) == 0.0_dp .AND. &
+                (A % Cols(j)+1)/2 /= (i+1)/2 ) Keep(j:j+1) = .FALSE.
+          END DO
+        ELSE
+          DO j=A % Rows(i), A % Rows(i+1)-1
+            IF ( A % Values(j) == 0.0_dp .AND. A % Cols(j) /= i ) Keep(j) = .FALSE.
+          END DO
+        END IF
+      END DO
+    END IF
     me  = ParEnv % MyPE
 
     ALLOCATE( scnt(PEs), sdsp(PEs), rcnt(PEs), rdsp(PEs), pos(PEs) )
@@ -1431,7 +1476,7 @@ CONTAINS
         nb => A % ParallelInfo % NeighbourList(i) % Neighbours
         tgt = nb(1)
       END IF
-      scnt(tgt+1) = scnt(tgt+1) + ( A % Rows(i+1) - A % Rows(i) )
+      scnt(tgt+1) = scnt(tgt+1) + COUNT( Keep(A % Rows(i):A % Rows(i+1)-1) )
     END DO
 
     sdsp(1) = 0
@@ -1451,6 +1496,7 @@ CONTAINS
         tgt = nb(1)
       END IF
       DO j=A % Rows(i), A % Rows(i+1)-1
+        IF ( .NOT. Keep(j) ) CYCLE
         pos(tgt+1) = pos(tgt+1) + 1
         sGrow(pos(tgt+1)) = A % Gorder(i)
         sGcol(pos(tgt+1)) = A % Gorder(A % Cols(j))
@@ -1555,6 +1601,12 @@ CONTAINS
     INTEGER :: p, q, ckey
     REAL(KIND=dp) :: vkey
 !------------------------------------------------------------------------------
+    ! The rows of circuit equations couple to all dofs of a massive coil: heap sort those.
+    IF ( hi - lo > 64 ) THEN
+      CALL SortF( hi-lo+1, col(lo:hi), val(lo:hi) )
+      RETURN
+    END IF
+
     DO p=lo+1,hi
       ckey = col(p); vkey = val(p); q = p - 1
       DO WHILE ( q >= lo .AND. col(q) > ckey )

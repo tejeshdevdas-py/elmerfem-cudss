@@ -303,8 +303,6 @@ ENDIF()
 
 # cuDSS: NVIDIA's GPU sparse direct solver.
 IF(WITH_CUDSS)
-  FIND_PACKAGE(CUDAToolkit REQUIRED)
-
   # Find cuDSS from CUDSS_ROOT.
   FIND_PACKAGE(CUDSS REQUIRED)
   SET(COMPILE_CUDSS_COMMLAYER TRUE CACHE BOOL "Compile cuDSS communication layer library. Not required if the cuDSS supplied one works.")
@@ -326,7 +324,7 @@ IF(WITH_CUDSS)
     SET(ELMER_CUDSS_COMMLAYER_NAME "\"libelmer_cudss_commlayer${CMAKE_SHARED_LIBRARY_SUFFIX}\"" CACHE INTERNAL "")
     set_property(TARGET elmer_cudss_commlayer PROPERTY CUDA_ARCHITECTURES native)
   ELSE()
-    SET(ELMER_CUDSS_COMMLAYER_NAME NULL INTERNAL)
+    SET(ELMER_CUDSS_COMMLAYER_NAME NULL)
   ENDIF(COMPILE_CUDSS_COMMLAYER)
 
 ENDIF()

@@ -25,6 +25,9 @@
 #include <stdlib.h>
 #include <cuda_runtime.h>
 #include <cudss.h>
+#include <string.h>
+#include <math.h>
+#include <time.h>
 #ifdef HAVE_MPI
 #include <mpi.h>
 #endif
@@ -47,6 +50,17 @@ typedef struct {
   void  *d_vals;
   void  *d_b;
   void  *d_x;
+
+  /* Host copy of the matrix as assembled (0-based, NOT regularized): the iterative
+   * refinement needs the true residual, and the arrays identify the sparsity pattern. */
+  int    *h_rows, *h_cols;
+  double *h_vals;
+  int     is_complex;
+
+  /* Gathered mode: every rank sends its rows to rank 0, which alone uses the GPU. */
+  int     gathered, rank, size, nloc, nglob;
+  int    *cnt, *dsp;          /* owned rows of each rank, and their offsets */
+  double *g_b, *g_x;          /* gathered right-hand side and solution (rank 0) */
 
 #ifdef HAVE_MPI
   /* MGMN only: kept alive for the whole factorization because the cuDSS
@@ -75,6 +89,133 @@ static int cudss_ok(cudssStatus_t st, const char *what)
   return 1;
 }
 
+
+/* Options of the next factorization, set by CUDSS_SolveSystem from the solver keywords. */
+static double cudss_regul = 0.0;      /* shift |a_ii|*regul on the diagonal, as with MUMPS */
+static int    cudss_refine_max = 10;
+static double cudss_refine_tol = 1.0e-15;
+static int    cudss_drop = 0;         /* leave out off-diagonal entries that are exactly zero */
+
+/* The last freed gathered context. Elmer rebuilds a constrained matrix in every nonlinear
+ * iteration and frees the old one; keeping the context saves the analysis when the pattern
+ * is unchanged. One entry only, dropped before anything else is factorized. */
+static ElmerCUDSS *cudss_cached = NULL;
+
+static double cudss_now(void)
+{
+#ifdef HAVE_MPI
+  return MPI_Wtime();
+#else
+  return (double)clock() / CLOCKS_PER_SEC;
+#endif
+}
+
+void FC_FUNC_(cudss_options,CUDSS_OPTIONS)(double *regul, int *maxit, double *tol, int *dropzeros)
+{
+  cudss_drop = *dropzeros;
+  cudss_regul = *regul;
+  cudss_refine_max = *maxit;
+  cudss_refine_tol = *tol;
+}
+
+/* Compact a 1-based CSR matrix in place, leaving out off-diagonal exact zeros. w: 1 real, 2 complex. */
+static void cudss_drop_zeros(int n, int *rows, int *cols, double *vals, int w)
+{
+  int i, j, q = 0, lo = rows[0] - 1;
+  for (i = 0; i < n; i++) {
+    int hi = rows[i + 1] - 1;
+    for (j = lo; j < hi; j++) {
+      const double *v = vals + (size_t)w * j;
+      if (v[0] == 0.0 && (w == 1 || v[1] == 0.0) && cols[j] != i + 1) continue;
+      cols[q] = cols[j];
+      memmove(vals + (size_t)w * q, v, w * sizeof(double));
+      q++;
+    }
+    lo = hi;
+    rows[i + 1] = q + 1;
+  }
+}
+
+/* Keep a host copy of the 0-based matrix. Returns 0 when out of memory. */
+static int cudss_keep_host(ElmerCUDSS *ctx, int n, int nnz, const int *rows,
+                           const int *cols, const void *vals, int is_complex)
+{
+  size_t nv = (size_t)nnz * (is_complex ? 2 : 1);
+  ctx->is_complex = is_complex;
+  ctx->h_rows = (int *)malloc((size_t)(n + 1) * sizeof(int));
+  ctx->h_cols = (int *)malloc((size_t)(nnz > 0 ? nnz : 1) * sizeof(int));
+  ctx->h_vals = (double *)malloc((nv > 0 ? nv : 1) * sizeof(double));
+  if (!ctx->h_rows || !ctx->h_cols || !ctx->h_vals) return 0;
+  memcpy(ctx->h_rows, rows, (size_t)(n + 1) * sizeof(int));
+  memcpy(ctx->h_cols, cols, (size_t)nnz * sizeof(int));
+  memcpy(ctx->h_vals, vals, nv * sizeof(double));
+  return 1;
+}
+
+/* Upload the values to the GPU, with a_ii + regul*|a_ii| on the diagonal if asked for. */
+static int cudss_upload_vals(ElmerCUDSS *ctx)
+{
+  int i, j, w = ctx->is_complex ? 2 : 1, ok;
+  size_t nnz = (size_t)ctx->h_rows[ctx->n];
+  double *v = ctx->h_vals;
+
+  if (cudss_regul > 0.0) {
+    v = (double *)malloc((nnz > 0 ? nnz : 1) * w * sizeof(double));
+    if (!v) return 0;
+    memcpy(v, ctx->h_vals, nnz * w * sizeof(double));
+    for (i = 0; i < ctx->n; i++)
+      for (j = ctx->h_rows[i]; j < ctx->h_rows[i + 1]; j++)
+        if (ctx->h_cols[j] == i)
+          v[(size_t)w * j] += cudss_regul * (w == 2 ? hypot(v[2 * (size_t)j], v[2 * (size_t)j + 1]) : fabs(v[j]));
+  }
+  ok = cuda_ok(cudaMemcpy(ctx->d_vals, v, nnz * ctx->esz, cudaMemcpyHostToDevice), "memcpy(vals)");
+  if (v != ctx->h_vals) free(v);
+  return ok;
+}
+
+/* r = b - A x with the unregularized matrix. Returns the componentwise backward error
+ * max_i |r_i| / (|A||x| + |b|)_i over the rows that are not negligible, and the plain
+ * relative residual |r|/|b| in *rel. */
+static double cudss_residual(const ElmerCUDSS *ctx, const double *x, const double *b,
+                             double *r, double *rel)
+{
+  int i, j, w = ctx->is_complex ? 2 : 1;
+  double omega = 0.0, rn = 0.0, bn = 0.0, amax = 0.0;
+  double *act = (double *)malloc((size_t)(ctx->n > 0 ? ctx->n : 1) * sizeof(double));
+  if (!act) { *rel = -1.0; return -1.0; }
+
+  for (i = 0; i < ctx->n; i++) {
+    if (w == 2) {
+      double rr = b[2 * i], ri = b[2 * i + 1], s = hypot(rr, ri);
+      for (j = ctx->h_rows[i]; j < ctx->h_rows[i + 1]; j++) {
+        const double *a = ctx->h_vals + 2 * (size_t)j, *q = x + 2 * (size_t)ctx->h_cols[j];
+        rr -= a[0] * q[0] - a[1] * q[1];
+        ri -= a[0] * q[1] + a[1] * q[0];
+        s += (fabs(a[0]) + fabs(a[1])) * (fabs(q[0]) + fabs(q[1]));
+      }
+      r[2 * i] = rr; r[2 * i + 1] = ri; act[i] = s;
+      rn += rr * rr + ri * ri; bn += b[2 * i] * b[2 * i] + b[2 * i + 1] * b[2 * i + 1];
+    } else {
+      double rr = b[i], s = fabs(b[i]);
+      for (j = ctx->h_rows[i]; j < ctx->h_rows[i + 1]; j++) {
+        rr -= ctx->h_vals[j] * x[ctx->h_cols[j]];
+        s += fabs(ctx->h_vals[j] * x[ctx->h_cols[j]]);
+      }
+      r[i] = rr; act[i] = s;
+      rn += rr * rr; bn += b[i] * b[i];
+    }
+    if (act[i] > amax) amax = act[i];
+  }
+  for (i = 0; i < ctx->n; i++) {
+    double e = w == 2 ? hypot(r[2 * i], r[2 * i + 1]) : fabs(r[i]);
+    double s = act[i] > 1e-12 * amax ? act[i] : 1e-12 * amax;
+    if (s > 0.0 && e / s > omega) omega = e / s;
+  }
+  free(act);
+  *rel = bn > 0.0 ? sqrt(rn / bn) : sqrt(rn);
+  return omega;
+}
+
 /* Destroy and null this context's per-factorization state: the three cuDSS matrix
  * descriptors, the data object (numeric factors + MGMN comm registration). */
 static void cudss_release_factors(ElmerCUDSS *ctx)
@@ -91,6 +232,10 @@ static void cudss_release_factors(ElmerCUDSS *ctx)
   if (ctx->d_vals) { cudaFree(ctx->d_vals); ctx->d_vals = NULL; }
   if (ctx->d_b)    { cudaFree(ctx->d_b);    ctx->d_b = NULL; }
   if (ctx->d_x)    { cudaFree(ctx->d_x);    ctx->d_x = NULL; }
+
+  free(ctx->h_rows); ctx->h_rows = NULL;
+  free(ctx->h_cols); ctx->h_cols = NULL;
+  free(ctx->h_vals); ctx->h_vals = NULL;
 }
 
 /* Full teardown: drop the factorization, then the handle/config that outlive it
@@ -100,6 +245,7 @@ static void cudss_teardown(ElmerCUDSS *ctx)
   if (!ctx) return;
 
   cudss_release_factors(ctx);
+  free(ctx->cnt); free(ctx->dsp); free(ctx->g_b); free(ctx->g_x);
 
   if (ctx->config) cudssConfigDestroy(ctx->config);
   if (ctx->handle) cudssDestroy(ctx->handle);
@@ -113,6 +259,9 @@ static void cudss_teardown(ElmerCUDSS *ctx)
  *
  * There is no value 1 (CUDSS_MTYPE_SYMMETRIC) implemented.
  */
+static int    cudss_host_threads = 1;
+static double cudss_t_plan = 0.0;   /* time of the last analysis */
+
 static ElmerCUDSS *cudss_factorize_impl(int n, int nnz, const int *rows,
                                         const int *cols, const void *vals,
                                         int mtype, int is_complex)
@@ -170,7 +319,8 @@ static ElmerCUDSS *cudss_factorize_impl(int n, int nnz, const int *rows,
 
     ok = cuda_ok(cudaMemcpy(ctx->d_rows, z_rows, (size_t)(n + 1) * sizeof(int), cudaMemcpyHostToDevice), "memcpy(rows)") &&
          cuda_ok(cudaMemcpy(ctx->d_cols, z_cols, (size_t)nnz * sizeof(int), cudaMemcpyHostToDevice), "memcpy(cols)") &&
-         cuda_ok(cudaMemcpy(ctx->d_vals, vals, (size_t)nnz * ctx->esz, cudaMemcpyHostToDevice), "memcpy(vals)");
+         cudss_keep_host(ctx, n, nnz, z_rows, z_cols, vals, is_complex) &&
+         cudss_upload_vals(ctx);
 
     free(z_rows);
     free(z_cols);
@@ -186,6 +336,19 @@ static ElmerCUDSS *cudss_factorize_impl(int n, int nnz, const int *rows,
       !cudss_ok(cudssDataCreate(ctx->handle, &ctx->data), "cudssDataCreate")) {
     cudss_teardown(ctx);
     return NULL;
+  }
+
+  /* The analysis runs on the host. With cuDSS's threading library in CUDSS_THREADING_LIB it uses
+   * ELMER_CUDSS_THREADS threads, by default as many as there are ranks (they are waiting). */
+  if (getenv("CUDSS_THREADING_LIB")) {
+    const char *e = getenv("ELMER_CUDSS_THREADS");
+    int nt = e ? atoi(e) : cudss_host_threads;
+    if (nt < 1) nt = 1;
+    if (!cudss_ok(cudssSetThreadingLayer(ctx->handle, NULL), "cudssSetThreadingLayer") ||
+        !cudss_ok(cudssConfigSet(ctx->config, CUDSS_CONFIG_HOST_NTHREADS, &nt, sizeof(nt)), "cudssConfigSet(HOST_NTHREADS)")) {
+      cudss_teardown(ctx);
+      return NULL;
+    }
   }
 
   /* Standard (gap-free) CSR: row i's entries run from d_rows[i] to
@@ -204,8 +367,10 @@ static ElmerCUDSS *cudss_factorize_impl(int n, int nnz, const int *rows,
     return NULL;
   }
 
+  cudss_t_plan = cudss_now();
   if (!cudss_ok(cudssExecute(ctx->handle, CUDSS_PHASE_ANALYSIS, ctx->config, ctx->data,
                     ctx->Amat, ctx->xmat, ctx->bmat), "cudssExecute(ANALYSIS)") ||
+      !((cudss_t_plan = cudss_now() - cudss_t_plan) >= 0.0) ||
       !cudss_ok(cudssExecute(ctx->handle, CUDSS_PHASE_FACTORIZATION, ctx->config, ctx->data,
                     ctx->Amat, ctx->xmat, ctx->bmat), "cudssExecute(FACTORIZATION)")) {
     cudss_teardown(ctx);
@@ -215,7 +380,7 @@ static ElmerCUDSS *cudss_factorize_impl(int n, int nnz, const int *rows,
   return ctx;
 }
 
-static int cudss_solve_impl(ElmerCUDSS *ctx, int n, void *x, const void *b)
+static int cudss_solve_once(ElmerCUDSS *ctx, int n, void *x, const void *b)
 {
   if (!ctx) {
     fprintf(stderr, "CUDSS_SolveSystem: solve called without a factorization\n");
@@ -242,6 +407,64 @@ static int cudss_solve_impl(ElmerCUDSS *ctx, int n, void *x, const void *b)
                  "memcpy(x)");
 }
 
+
+/* Solve, then refine against the matrix as assembled (the factors may hold the regularized
+ * one). Stops at the tolerance, at the iteration limit, or when a step no longer helps. */
+static int cudss_solve_refined(ElmerCUDSS *ctx, int n, double *x, const double *b)
+{
+  size_t i, m = (size_t)n * (ctx && ctx->is_complex ? 2 : 1);
+  double *r, *d, *y, w0, w1, r0, r1, t0 = cudss_now();
+  int it = 0;
+
+  if (!cudss_solve_once(ctx, n, x, b)) return 0;
+  if (!ctx->h_vals) return 1;
+  r = (double *)malloc(m * sizeof(double)); d = (double *)malloc(m * sizeof(double)); y = (double *)malloc(m * sizeof(double));
+  if (!r || !d || !y) { free(r); free(d); free(y); return 0; }
+
+  w0 = w1 = cudss_residual(ctx, x, b, r, &r0); r1 = r0;
+  while (it < cudss_refine_max && !(w1 <= cudss_refine_tol)) {
+    double w2, r2;
+    if (!cudss_solve_once(ctx, n, d, r)) { free(r); free(d); free(y); return 0; }
+    for (i = 0; i < m; i++) y[i] = x[i] + d[i];
+    w2 = cudss_residual(ctx, y, b, r, &r2);
+    if (!(w2 < w1)) break;
+    memcpy(x, y, m * sizeof(double)); it++;
+    r1 = r2;
+    if (w2 > 0.5 * w1) { w1 = w2; break; }
+    w1 = w2;
+  }
+  free(r); free(d); free(y);
+  printf("CUDSS: refinement steps %d, backward error %.2e -> %.2e, |r|/|b| %.2e -> %.2e, solve time %.3f s\n",
+         it, w0, w1, r0, r1, cudss_now() - t0);
+  fflush(stdout);
+  if (!isfinite(w1)) { fprintf(stderr, "CUDSS_SolveSystem: solution is not finite\n"); return 0; }
+  return 1;
+}
+
+static int cudss_solve_impl(ElmerCUDSS *ctx, int n, void *x, const void *b)
+{
+#ifdef HAVE_MPI
+  if (ctx && ctx->gathered) {
+    int i, ok = 1, w = ctx->esz == 2 * sizeof(double) ? 2 : 1, *c = NULL, *o = NULL;
+    if (n != ctx->nloc) {
+      fprintf(stderr, "CUDSS_SolveSystem: solve called with n=%d, expected %d\n", n, ctx->nloc);
+      MPI_Abort(ctx->comm, 1);
+    }
+    if (ctx->rank == 0) {
+      c = (int *)malloc(ctx->size * sizeof(int)); o = (int *)malloc(ctx->size * sizeof(int));
+      for (i = 0; i < ctx->size; i++) { c[i] = w * ctx->cnt[i]; o[i] = w * ctx->dsp[i]; }
+    }
+    MPI_Gatherv((void *)b, w * n, MPI_DOUBLE, ctx->g_b, c, o, MPI_DOUBLE, 0, ctx->comm);
+    if (ctx->rank == 0) ok = cudss_solve_refined(ctx, ctx->nglob, ctx->g_x, ctx->g_b);
+    MPI_Bcast(&ok, 1, MPI_INT, 0, ctx->comm);
+    if (ok) MPI_Scatterv(ctx->g_x, c, o, MPI_DOUBLE, x, w * n, MPI_DOUBLE, 0, ctx->comm);
+    free(c); free(o);
+    return ok;
+  }
+#endif
+  return cudss_solve_refined(ctx, n, (double *)x, (const double *)b);
+}
+
 ElmerCUDSS *FC_FUNC_(cudss_ffactorize,CUDSS_FFACTORIZE)
     (int *n, int *nnz, int *rows, int *cols, double *vals, int *mtype)
 {
@@ -253,7 +476,8 @@ ElmerCUDSS *FC_FUNC_(cudss_ffactorize,CUDSS_FFACTORIZE)
 ElmerCUDSS *FC_FUNC_(cudss_zfactorize,CUDSS_ZFACTORIZE)
     (int *n, int *nnz, int *rows, int *cols, double *vals, int *mtype)
 {
-  return cudss_factorize_impl(*n, *nnz, rows, cols, vals, *mtype, 1);
+  if (cudss_drop) cudss_drop_zeros(*n, rows, cols, vals, 2);   /* the caller's temporary copy */
+  return cudss_factorize_impl(*n, rows[*n] - 1, rows, cols, vals, *mtype, 1);
 }
 
 void FC_FUNC_(cudss_fsolve,CUDSS_FSOLVE)(ElmerCUDSS **handle, int *n, double *x,
@@ -270,7 +494,11 @@ void FC_FUNC_(cudss_zsolve,CUDSS_ZSOLVE)(ElmerCUDSS **handle, int *n, double *x,
 
 void FC_FUNC_(cudss_ffree,CUDSS_FFREE)(ElmerCUDSS **handle)
 {
-  cudss_teardown(*handle);
+  if (*handle && (*handle)->gathered) {
+    if (cudss_cached) cudss_teardown(cudss_cached);
+    cudss_cached = *handle;
+  } else
+    cudss_teardown(*handle);
   *handle = NULL;
 }
 
@@ -446,6 +674,119 @@ static int cudss_refactor_values(ElmerCUDSS *ctx, const void *vals, int nnzloc,
                   "cudssExecute(numeric refactor)");
 }
 
+/* Gathered factorization: the owned block rows of all ranks are collected on rank 0, which
+ * factorizes them on its GPU like a serial run. For one GPU per node, where the MGMN mode
+ * would only make the ranks share it; needs no cuDSS communication layer. Assembly and
+ * post-processing stay parallel. The context lives on every rank; same pattern (compared
+ * entry by entry) means a value-only update that skips the analysis. Collective. */
+static int cudss_dfactorize_gathered(ElmerCUDSS **ctxp, int nglob, int nloc, int nnzloc,
+    int first_row, const int *rows, const int *cols, const void *vals, int mtype,
+    int reuse_pivoting, int is_complex, MPI_Comm comm)
+{
+  ElmerCUDSS *ctx = *ctxp, *f = NULL;
+  int i, k, fresh = 0, ok = 1, w = is_complex ? 2 : 1, rank, size, *rl = NULL;
+  int *cnt = NULL, *dsp = NULL, *zc = NULL, *zd = NULL, *vc = NULL, *vd = NULL, *fr = NULL;
+  int *G = NULL, *gr = NULL, *gc = NULL;
+  double *gv = NULL, t0 = cudss_now(), t1;
+  const char *what = "analysis+factorization";
+
+  MPI_Comm_rank(comm, &rank); MPI_Comm_size(comm, &size);
+  if (rank == 0) {
+    cnt = (int *)malloc(size * sizeof(int)); dsp = (int *)malloc(size * sizeof(int)); fr = (int *)malloc(size * sizeof(int));
+    zc = (int *)malloc(size * sizeof(int)); zd = (int *)malloc(size * sizeof(int));
+    vc = (int *)malloc(size * sizeof(int)); vd = (int *)malloc(size * sizeof(int));
+  }
+  MPI_Gather(&nloc, 1, MPI_INT, cnt, 1, MPI_INT, 0, comm);
+  MPI_Gather(&nnzloc, 1, MPI_INT, zc, 1, MPI_INT, 0, comm);
+  MPI_Gather(&first_row, 1, MPI_INT, fr, 1, MPI_INT, 0, comm);
+  if (rank == 0) {
+    long long nz = 0; int nr = 0;
+    for (i = 0; i < size; i++) {
+      dsp[i] = nr; zd[i] = (int)nz; vc[i] = w * zc[i]; vd[i] = (int)(w * nz);
+      if (cnt[i] > 0 && fr[i] != nr) ok = 0;     /* rank order must be row order */
+      nr += cnt[i]; nz += zc[i];
+    }
+    if (nr != nglob || w * nz > 2147483647LL) ok = 0;
+    if (ok) {
+      G = (int *)malloc((size_t)(nglob > 0 ? nglob : 1) * sizeof(int)); gr = (int *)malloc((size_t)(nglob + 1) * sizeof(int));
+      gc = (int *)malloc((size_t)(nz > 0 ? nz : 1) * sizeof(int)); gv = (double *)malloc((size_t)(nz > 0 ? nz : 1) * w * sizeof(double));
+      if (!G || !gr || !gc || !gv) ok = 0;
+    }
+    if (!ok) fprintf(stderr, "CUDSS_SolveSystem: cannot gather the matrix (n=%d of %d, nnz=%lld)\n", nr, nglob, nz);
+  }
+  MPI_Bcast(&ok, 1, MPI_INT, 0, comm);
+  if (!ok) goto done;
+
+  rl = (int *)malloc((size_t)(nloc > 0 ? nloc : 1) * sizeof(int));
+  if (!rl) MPI_Abort(comm, 1);
+  for (i = 0; i < nloc; i++) rl[i] = rows[i + 1] - rows[i];
+  MPI_Gatherv(rl, nloc, MPI_INT, G, cnt, dsp, MPI_INT, 0, comm);
+  MPI_Gatherv((void *)cols, nnzloc, MPI_INT, gc, zc, zd, MPI_INT, 0, comm);
+  MPI_Gatherv((void *)vals, w * nnzloc, MPI_DOUBLE, gv, vc, vd, MPI_DOUBLE, 0, comm);
+  free(rl); rl = NULL;
+  t1 = cudss_now();
+
+  if (cudss_cached) {
+    if (!ctx) ctx = cudss_cached; else cudss_teardown(cudss_cached);
+    cudss_cached = NULL;
+  }
+  if (!ctx) {
+    ctx = (ElmerCUDSS *)calloc(1, sizeof(ElmerCUDSS));
+    if (!ctx) MPI_Abort(comm, 1);
+  }
+  if (rank == 0) {
+    gr[0] = 1;                                   /* 1-based, as cudss_factorize_impl expects */
+    for (i = 0; i < nglob; i++) gr[i + 1] = gr[i] + G[i];
+    if (cudss_drop) cudss_drop_zeros(nglob, gr, gc, gv, w);
+
+    if (ctx->data && ctx->n == nglob && ctx->is_complex == is_complex && ctx->h_rows[nglob] == gr[nglob] - 1) {
+      int same = 1;
+      for (i = 0; same && i <= nglob; i++) same = ctx->h_rows[i] == gr[i] - 1;
+      for (k = 0; same && k < gr[nglob] - 1; k++) same = ctx->h_cols[k] == gc[k] - 1;
+      if (same) {
+        memcpy(ctx->cnt, cnt, size * sizeof(int)); memcpy(ctx->dsp, dsp, size * sizeof(int));
+        memcpy(ctx->h_vals, gv, (size_t)(gr[nglob] - 1) * w * sizeof(double));
+        ok = cudss_upload_vals(ctx) &&
+             cudss_ok(cudssExecute(ctx->handle, reuse_pivoting ? CUDSS_PHASE_REFACTORIZATION : CUDSS_PHASE_FACTORIZATION,
+                          ctx->config, ctx->data, ctx->Amat, ctx->xmat, ctx->bmat), "cudssExecute(numeric refactor)");
+        what = "factorization only";
+        goto timed;
+      }
+    }
+    cudss_host_threads = size;
+    cudss_release_factors(ctx);                  /* never two factorizations on the GPU */
+    f = cudss_factorize_impl(nglob, gr[nglob] - 1, gr, gc, gv, mtype, is_complex);
+    ok = f != NULL;
+    if (ok) {
+      if (ctx->config) cudssConfigDestroy(ctx->config);
+      if (ctx->handle) cudssDestroy(ctx->handle);
+      free(ctx->cnt); free(ctx->dsp); free(ctx->g_b); free(ctx->g_x);
+      *ctx = *f; free(f); fresh = 1;
+      ctx->g_b = (double *)malloc((size_t)(nglob > 0 ? nglob : 1) * w * sizeof(double));
+      ctx->g_x = (double *)malloc((size_t)(nglob > 0 ? nglob : 1) * w * sizeof(double));
+      ctx->cnt = cnt; ctx->dsp = dsp; cnt = dsp = NULL;
+      if (!ctx->g_b || !ctx->g_x) ok = 0;
+    }
+timed:
+    if (ok) {
+      cudssExecute(ctx->handle, CUDSS_PHASE_SOLVE, ctx->config, ctx->data, ctx->Amat, ctx->xmat, ctx->bmat); /* waits for the factors */
+      printf("CUDSS: n=%d nnz=%d %s, gather %.3f s, %s %.3f s (analysis %.3f s), regularization %.1e\n", nglob, gr[nglob] - 1,
+             is_complex ? "complex" : "real", t1 - t0, what, cudss_now() - t1, fresh ? cudss_t_plan : 0.0, cudss_regul);
+      fflush(stdout);
+    }
+  }
+  MPI_Bcast(&ok, 1, MPI_INT, 0, comm);
+  ctx->gathered = 1; ctx->rank = rank; ctx->size = size; ctx->nloc = nloc; ctx->nglob = nglob;
+  ctx->comm = comm; ctx->is_complex = is_complex; ctx->esz = w * sizeof(double);
+
+done:
+  free(cnt); free(dsp); free(fr); free(zc); free(zd); free(vc); free(vd);
+  free(G); free(gr); free(gc); free(gv);
+  if (!ok) { cudss_teardown(ctx); ctx = NULL; }
+  *ctxp = ctx;
+  return ok;
+}
+
 /* Distributed (MGMN) factorization of the owned block into the matrix's
  * persistent context *ctxp: create it, reuse it as a value-only update, or
  * rebuild it. Returns 1 on success (*ctxp live), 0 on failure (*ctxp NULL).
@@ -466,6 +807,11 @@ static int cudss_dfactorize_par_impl(ElmerCUDSS **ctxp, int nglob, int nnz_glob,
     int is_complex, MPI_Comm comm)
 {
   ElmerCUDSS *ctx = *ctxp;
+
+  /* The MGMN mode needs one GPU per rank and a communication layer built for this MPI. */
+  if (!getenv("ELMER_CUDSS_MGMN"))
+    return cudss_dfactorize_gathered(ctxp, nglob, nloc, nnzloc, first_row, rows, cols, vals,
+                                     mtype, reuse_pivoting, is_complex, comm);
 
   if (ctx == NULL) {
     /* First factorization for this matrix: create the handle, config and comm
