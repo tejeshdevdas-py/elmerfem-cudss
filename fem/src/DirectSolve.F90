@@ -735,10 +735,10 @@ CONTAINS
         INTEGER(KIND=AddrInt) :: cudss
      END SUBROUTINE cudss_zsolve
 
-     SUBROUTINE cudss_options(regul,maxit,tol,dropzeros) BIND(c,NAME="cudss_options")
+     SUBROUTINE cudss_options(regul,maxit,tol,dropzeros,hybrid,devlimit) BIND(c,NAME="cudss_options")
         USE Types
-        REAL(KIND=dp) :: regul, tol
-        INTEGER :: maxit, dropzeros
+        REAL(KIND=dp) :: regul, tol, devlimit
+        INTEGER :: maxit, dropzeros, hybrid
      END SUBROUTINE cudss_options
 
      SUBROUTINE cudss_ffree(cudss) BIND(c,NAME="cudss_ffree")
@@ -756,8 +756,8 @@ CONTAINS
   REAL(KIND=dp), ALLOCATABLE, TARGET :: TVals(:)
   INTEGER, ALLOCATABLE :: ZRows(:), ZCols(:)
   COMPLEX(KIND=dp), ALLOCATABLE :: ZVals(:), zb(:), zx(:)
-  REAL(KIND=dp) :: Regul, RefTol
-  INTEGER :: RefMax, DropZeros
+  REAL(KIND=dp) :: Regul, RefTol, DevLimit
+  INTEGER :: RefMax, DropZeros, Hybrid
 
   IF ( PRESENT(Free_Fact) ) THEN
     IF ( Free_Fact ) THEN
@@ -782,7 +782,22 @@ CONTAINS
   IF ( .NOT. Found ) RefTol = 1.0e-15_dp
   DropZeros = 0
   IF ( ListGetLogical( Solver % Values, 'Mumps Drop Zeros', Found ) ) DropZeros = 1
-  CALL cudss_options( Regul, RefMax, RefTol, DropZeros )
+  ! Hybrid memory mode, which keeps part of the factors in host memory: by default (-1) only when the
+  ! system does not fit into the GPU. The keyword forces it on or off. The limit is the GPU memory in
+  ! GB that cuDSS may use, by default 90 % of what is free.
+  Hybrid = -1
+  IF ( ListGetLogical( Solver % Values, 'cuDSS Hybrid Memory', Found ) ) THEN
+    Hybrid = 1
+  ELSE IF ( Found ) THEN
+    Hybrid = 0
+  END IF
+  DevLimit = ListGetConstReal( Solver % Values, 'cuDSS Device Memory Limit', Found )
+  IF ( .NOT. Found ) DevLimit = 0.0_dp
+  IF ( Found .AND. DevLimit <= 0.0_dp ) &
+      CALL Fatal('CUDSS_SolveSystem','"cuDSS Device Memory Limit" must be positive (GB)')
+  IF ( Found .AND. Hybrid == 0 ) &
+      CALL Warn('CUDSS_SolveSystem','"cuDSS Device Memory Limit" has no effect with "cuDSS Hybrid Memory = False"')
+  CALL cudss_options( Regul, RefMax, RefTol, DropZeros, Hybrid, DevLimit )
 
   IF ( ParEnv % PEs > 1 ) THEN
 #ifdef HAVE_MPI

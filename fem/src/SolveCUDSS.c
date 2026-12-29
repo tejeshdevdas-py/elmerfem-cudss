@@ -21,6 +21,7 @@
 #include "../config.h"
 #ifdef HAVE_CUDSS
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <cuda_runtime.h>
@@ -30,6 +31,11 @@
 #include <time.h>
 #ifdef HAVE_MPI
 #include <mpi.h>
+#endif
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <dlfcn.h>
 #endif
 
 typedef struct {
@@ -61,6 +67,9 @@ typedef struct {
   int     gathered, rank, size, nloc, nglob;
   int    *cnt, *dsp;          /* owned rows of each rank, and their offsets */
   double *g_b, *g_x;          /* gathered right-hand side and solution (rank 0) */
+  int     hybrid_opt;         /* cudss_hybrid and cudss_dev_limit at the analysis */
+  double  dev_limit;
+  int     hybrid;             /* the hybrid memory mode is on */
 
 #ifdef HAVE_MPI
   /* MGMN only: kept alive for the whole factorization because the cuDSS
@@ -69,11 +78,67 @@ typedef struct {
 #endif
 } ElmerCUDSS;
 
+#define CUDSS_GB 1073741824.0
+
+static int    cudss_mgmn_note = 0;    /* the multi-GPU note was printed */
+/* Hybrid memory mode (part of the factors stays in host memory, slower): -1 only when the system does
+ * not fit into the device memory, 0 never, 1 always. */
+static int    cudss_hybrid = -1;
+static double cudss_dev_limit = 0.0;  /* device memory cuDSS may use in GB, 0: 90 % of what is free */
+
+/* Free device memory. On Windows CUDA counts memory of other programs as available, because the driver
+ * can move it out. NVML (part of the driver, as used by nvidia-smi) reports what is really free. */
+static size_t cudss_device_free(void)
+{
+  typedef struct { unsigned long long total, free, used; } nvml_memory;
+  typedef int (*init_t)(void);
+  typedef int (*handle_t)(const char *, void **);
+  typedef int (*info_t)(void *, nvml_memory *);
+  static int state = 0;                /* 0 not tried, 1 usable, -1 not available */
+  static void *dev = NULL;
+  static info_t info = NULL;
+  size_t avail = 0, total = 0;
+  nvml_memory m;
+
+  if (cudaMemGetInfo(&avail, &total) != cudaSuccess) return 0;
+  if (state == 0) {
+    char id[32] = "";
+    int d = 0;
+    init_t init;
+    handle_t handle;
+#ifdef _WIN32
+    HMODULE lib = LoadLibraryExA("nvml.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+#define NVML_SYM(name) (void *)GetProcAddress(lib, name)
+#else
+    void *lib = dlopen("libnvidia-ml.so.1", RTLD_LAZY);
+#define NVML_SYM(name) dlsym(lib, name)
+#endif
+    state = -1;
+    if (lib) {
+      init = (init_t)NVML_SYM("nvmlInit_v2");
+      handle = (handle_t)NVML_SYM("nvmlDeviceGetHandleByPciBusId_v2");
+      info = (info_t)NVML_SYM("nvmlDeviceGetMemoryInfo");
+      if (init && handle && info && cudaGetDevice(&d) == cudaSuccess &&
+          cudaDeviceGetPCIBusId(id, sizeof(id), d) == cudaSuccess && init() == 0 && handle(id, &dev) == 0) state = 1;
+    }
+  }
+  if (state == 1 && info(dev, &m) == 0 && m.free < avail) avail = (size_t)m.free;
+  return avail;
+}
+
+static void cudss_memory_hint(void)
+{
+  fprintf(stderr, "CUDSS_SolveSystem: not enough GPU memory (%.2f GB free). %s\n", cudss_device_free() / CUDSS_GB,
+          cudss_hybrid ? "Free GPU or host memory, or use MUMPS."
+                       : "Remove 'cuDSS Hybrid Memory = False', or use MUMPS.");
+}
+
 static int cuda_ok(cudaError_t st, const char *what)
 {
   if (st != cudaSuccess) {
     fprintf(stderr, "CUDSS_SolveSystem: CUDA call '%s' failed: %s\n",
             what, cudaGetErrorString(st));
+    if (st == cudaErrorMemoryAllocation) cudss_memory_hint();
     return 0;
   }
   return 1;
@@ -84,6 +149,7 @@ static int cudss_ok(cudssStatus_t st, const char *what)
   if (st != CUDSS_STATUS_SUCCESS) {
     fprintf(stderr, "CUDSS_SolveSystem: cuDSS call '%s' failed with status %d\n",
             what, (int)st);
+    if (st == CUDSS_STATUS_ALLOC_FAILED) cudss_memory_hint();
     return 0;
   }
   return 1;
@@ -110,8 +176,11 @@ static double cudss_now(void)
 #endif
 }
 
-void FC_FUNC_(cudss_options,CUDSS_OPTIONS)(double *regul, int *maxit, double *tol, int *dropzeros)
+void FC_FUNC_(cudss_options,CUDSS_OPTIONS)(double *regul, int *maxit, double *tol, int *dropzeros,
+                                              int *hybrid, double *devlimit)
 {
+  cudss_hybrid = *hybrid;
+  cudss_dev_limit = *devlimit;
   cudss_drop = *dropzeros;
   cudss_regul = *regul;
   cudss_refine_max = *maxit;
@@ -262,6 +331,77 @@ static void cudss_teardown(ElmerCUDSS *ctx)
 static int    cudss_host_threads = 1;
 static double cudss_t_plan = 0.0;   /* time of the last analysis */
 
+static int cudss_analyse(ElmerCUDSS *ctx)
+{
+  if (ctx->hybrid &&                       /* has to be chosen before the analysis */
+      !cudss_ok(cudssConfigSet(ctx->config, CUDSS_CONFIG_HYBRID_MEMORY_MODE, &ctx->hybrid, sizeof(int)),
+                "cudssConfigSet(HYBRID_MEMORY_MODE)")) return 0;
+  return cudss_ok(cudssExecute(ctx->handle, CUDSS_PHASE_ANALYSIS, ctx->config, ctx->data,
+                               ctx->Amat, ctx->xmat, ctx->bmat), "cudssExecute(ANALYSIS)");
+}
+
+/* Hybrid memory mode, after the analysis: tell cuDSS how much device memory it may use. */
+static int cudss_set_device_limit(ElmerCUDSS *ctx, double budget)
+{
+  int64_t lim = (int64_t)budget, need = 0;
+  size_t got = 0;
+
+  if (!cudss_ok(cudssDataGet(ctx->handle, ctx->data, CUDSS_DATA_HYBRID_DEVICE_MEMORY_MIN, &need, sizeof(need), &got),
+                "cudssDataGet(HYBRID_DEVICE_MEMORY_MIN)")) return 0;
+  if (lim < need) {
+    if (ctx->dev_limit > 0.0) {
+      fprintf(stderr, "CUDSS_SolveSystem: 'cuDSS Device Memory Limit' is %.3f GB, but this system needs at least %.3f GB\n",
+              lim / CUDSS_GB, need / CUDSS_GB);
+      return 0;
+    }
+    fprintf(stderr, "CUDSS_SolveSystem: %.3f GB of GPU memory can be used, but this system needs at least %.3f GB. Trying anyway.\n",
+            lim / CUDSS_GB, need / CUDSS_GB);
+    lim = need;
+  }
+  printf("CUDSS: hybrid memory mode, GPU limit %.3f GB, minimum %.3f GB\n", lim / CUDSS_GB, need / CUDSS_GB);
+  return cudss_ok(cudssConfigSet(ctx->config, CUDSS_CONFIG_HYBRID_DEVICE_MEMORY_LIMIT, &lim, sizeof(lim)),
+                  "cudssConfigSet(HYBRID_DEVICE_MEMORY_LIMIT)");
+}
+
+/* Analysis and factorization. By default the system is analysed for device memory only, and again for
+ * the hybrid memory mode if the factors turn out not to fit. */
+static int cudss_analyse_factorize(ElmerCUDSS *ctx)
+{
+  double budget, t = cudss_now();
+  int64_t est[16] = {0};
+  size_t got = 0;
+  cudssStatus_t st;
+
+  ctx->hybrid_opt = cudss_hybrid;
+  ctx->dev_limit = cudss_dev_limit;
+  ctx->hybrid = cudss_hybrid == 1;
+  budget = ctx->dev_limit > 0.0 ? ctx->dev_limit * CUDSS_GB : 0.9 * (double)cudss_device_free();
+
+  if (!cudss_analyse(ctx)) return 0;
+  if (cudss_hybrid == -1 &&
+      cudssDataGet(ctx->handle, ctx->data, CUDSS_DATA_MEMORY_ESTIMATES, est, sizeof(est), &got) == CUDSS_STATUS_SUCCESS &&
+      (double)est[1] > budget) {             /* est[1]: peak device memory */
+    printf("CUDSS: %.3f GB of GPU memory needed, %.3f GB can be used: switching to the hybrid memory mode\n",
+           est[1] / CUDSS_GB, budget / CUDSS_GB);
+    ctx->hybrid = 1;
+    if (!cudss_analyse(ctx)) return 0;
+  }
+  cudss_t_plan = cudss_now() - t;
+  if (ctx->hybrid && !cudss_set_device_limit(ctx, budget)) return 0;
+
+  st = cudssExecute(ctx->handle, CUDSS_PHASE_FACTORIZATION, ctx->config, ctx->data, ctx->Amat, ctx->xmat, ctx->bmat);
+  if (st == CUDSS_STATUS_ALLOC_FAILED && cudss_hybrid == -1 && !ctx->hybrid) {
+    printf("CUDSS: out of GPU memory in the factorization: switching to the hybrid memory mode\n");
+    ctx->hybrid = 1;                         /* start again with a new data object: this frees the factors */
+    cudssDataDestroy(ctx->handle, ctx->data); ctx->data = NULL;
+    if (!cudss_ok(cudssDataCreate(ctx->handle, &ctx->data), "cudssDataCreate")) return 0;
+    if (ctx->dev_limit <= 0.0) budget = 0.9 * (double)cudss_device_free();
+    if (!cudss_analyse(ctx) || !cudss_set_device_limit(ctx, budget)) return 0;
+    st = cudssExecute(ctx->handle, CUDSS_PHASE_FACTORIZATION, ctx->config, ctx->data, ctx->Amat, ctx->xmat, ctx->bmat);
+  }
+  return cudss_ok(st, "cudssExecute(FACTORIZATION)");
+}
+
 static ElmerCUDSS *cudss_factorize_impl(int n, int nnz, const int *rows,
                                         const int *cols, const void *vals,
                                         int mtype, int is_complex)
@@ -367,12 +507,7 @@ static ElmerCUDSS *cudss_factorize_impl(int n, int nnz, const int *rows,
     return NULL;
   }
 
-  cudss_t_plan = cudss_now();
-  if (!cudss_ok(cudssExecute(ctx->handle, CUDSS_PHASE_ANALYSIS, ctx->config, ctx->data,
-                    ctx->Amat, ctx->xmat, ctx->bmat), "cudssExecute(ANALYSIS)") ||
-      !((cudss_t_plan = cudss_now() - cudss_t_plan) >= 0.0) ||
-      !cudss_ok(cudssExecute(ctx->handle, CUDSS_PHASE_FACTORIZATION, ctx->config, ctx->data,
-                    ctx->Amat, ctx->xmat, ctx->bmat), "cudssExecute(FACTORIZATION)")) {
+  if (!cudss_analyse_factorize(ctx)) {
     cudss_teardown(ctx);
     return NULL;
   }
@@ -739,7 +874,7 @@ static int cudss_dfactorize_gathered(ElmerCUDSS **ctxp, int nglob, int nloc, int
     for (i = 0; i < nglob; i++) gr[i + 1] = gr[i] + G[i];
     if (cudss_drop) cudss_drop_zeros(nglob, gr, gc, gv, w);
 
-    if (ctx->data && ctx->n == nglob && ctx->is_complex == is_complex && ctx->h_rows[nglob] == gr[nglob] - 1) {
+    if (ctx->data && ctx->hybrid_opt == cudss_hybrid && ctx->dev_limit == cudss_dev_limit && ctx->n == nglob && ctx->is_complex == is_complex && ctx->h_rows[nglob] == gr[nglob] - 1) {
       int same = 1;
       for (i = 0; same && i <= nglob; i++) same = ctx->h_rows[i] == gr[i] - 1;
       for (k = 0; same && k < gr[nglob] - 1; k++) same = ctx->h_cols[k] == gc[k] - 1;
@@ -812,6 +947,9 @@ static int cudss_dfactorize_par_impl(ElmerCUDSS **ctxp, int nglob, int nnz_glob,
   if (!getenv("ELMER_CUDSS_MGMN"))
     return cudss_dfactorize_gathered(ctxp, nglob, nloc, nnzloc, first_row, rows, cols, vals,
                                      mtype, reuse_pivoting, is_complex, comm);
+
+  if (cudss_hybrid == 1 && !cudss_mgmn_note++ && first_row == 0)
+    fprintf(stderr, "CUDSS_SolveSystem: 'cuDSS Hybrid Memory' is ignored in the multi-GPU mode\n");
 
   if (ctx == NULL) {
     /* First factorization for this matrix: create the handle, config and comm
