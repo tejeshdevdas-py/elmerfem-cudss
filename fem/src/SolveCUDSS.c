@@ -62,6 +62,7 @@ typedef struct {
   int    *h_rows, *h_cols;
   double *h_vals;
   int     is_complex;
+  int     upper;              /* only the upper triangle is stored (positive definite) */
 
   /* Gathered mode: every rank sends its rows to rank 0, which alone uses the GPU. */
   int     gathered, rank, size, nloc, nglob;
@@ -172,8 +173,9 @@ static int cudss_ok(cudssStatus_t st, const char *what)
 
 /* Options of the next factorization, set by CUDSS_SolveSystem from the solver keywords. */
 static double cudss_regul = 0.0;      /* shift |a_ii|*regul on the diagonal, as with MUMPS */
-static int    cudss_refine_max = 10;
+static int    cudss_refine_max = 50;
 static double cudss_refine_tol = 1.0e-15;
+static double cudss_pivot_eps = 1.0e-10;
 static int    cudss_drop = 0;         /* leave out off-diagonal entries that are exactly zero */
 
 /* The last freed gathered context. Elmer rebuilds a constrained matrix in every nonlinear
@@ -191,13 +193,14 @@ static double cudss_now(void)
 }
 
 void FC_FUNC_(cudss_options,CUDSS_OPTIONS)(double *regul, int *maxit, double *tol, int *dropzeros,
-                                              int *hybrid, double *devlimit)
+                                              int *hybrid, double *devlimit, double *piveps)
 {
+  cudss_pivot_eps = *piveps;
   cudss_hybrid = *hybrid;
   cudss_dev_limit = *devlimit;
   cudss_drop = *dropzeros;
   cudss_regul = *regul;
-  cudss_refine_max = *maxit;
+  cudss_refine_max = *maxit > 0 && *maxit < 20 ? 20 : *maxit;   /* the limit also counts the inner solves */
   cudss_refine_tol = *tol;
 }
 
@@ -256,47 +259,69 @@ static int cudss_upload_vals(ElmerCUDSS *ctx)
   return ok;
 }
 
-/* r = b - A x with the unregularized matrix. Returns the componentwise backward error
- * max_i |r_i| / (|A||x| + |b|)_i over the rows that are not negligible, and the plain
- * relative residual |r|/|b| in *rel. */
-static double cudss_residual(const ElmerCUDSS *ctx, const double *x, const double *b,
-                             double *r, double *rel)
+/* y = A x with the matrix as assembled (not regularized). act, if not NULL: |A||x|. */
+static void cudss_matvec(const ElmerCUDSS *ctx, const double *x, double *y, double *act)
 {
   int i, j, w = ctx->is_complex ? 2 : 1;
-  double omega = 0.0, rn = 0.0, bn = 0.0, amax = 0.0;
-  double *act = (double *)malloc((size_t)(ctx->n > 0 ? ctx->n : 1) * sizeof(double));
-  if (!act) { *rel = -1.0; return -1.0; }
 
-  for (i = 0; i < ctx->n; i++) {
-    if (w == 2) {
-      double rr = b[2 * i], ri = b[2 * i + 1], s = hypot(rr, ri);
-      for (j = ctx->h_rows[i]; j < ctx->h_rows[i + 1]; j++) {
-        const double *a = ctx->h_vals + 2 * (size_t)j, *q = x + 2 * (size_t)ctx->h_cols[j];
-        rr -= a[0] * q[0] - a[1] * q[1];
-        ri -= a[0] * q[1] + a[1] * q[0];
-        s += (fabs(a[0]) + fabs(a[1])) * (fabs(q[0]) + fabs(q[1]));
+  memset(y, 0, (size_t)ctx->n * w * sizeof(double));
+  if (act) memset(act, 0, (size_t)ctx->n * sizeof(double));
+  for (i = 0; i < ctx->n; i++)
+    for (j = ctx->h_rows[i]; j < ctx->h_rows[i + 1]; j++) {
+      int k = ctx->h_cols[j];
+      const double *a = ctx->h_vals + (size_t)w * j;
+      if (w == 2) {
+        const double *q = x + 2 * (size_t)k;
+        y[2 * (size_t)i]     += a[0] * q[0] - a[1] * q[1];
+        y[2 * (size_t)i + 1] += a[0] * q[1] + a[1] * q[0];
+        if (act) act[i] += (fabs(a[0]) + fabs(a[1])) * (fabs(q[0]) + fabs(q[1]));
+      } else {
+        y[i] += a[0] * x[k];
+        if (act) act[i] += fabs(a[0] * x[k]);
+        if (ctx->upper && k != i) {              /* the other triangle */
+          y[k] += a[0] * x[i];
+          if (act) act[k] += fabs(a[0] * x[i]);
+        }
       }
-      r[2 * i] = rr; r[2 * i + 1] = ri; act[i] = s;
-      rn += rr * rr + ri * ri; bn += b[2 * i] * b[2 * i] + b[2 * i + 1] * b[2 * i + 1];
-    } else {
-      double rr = b[i], s = fabs(b[i]);
-      for (j = ctx->h_rows[i]; j < ctx->h_rows[i + 1]; j++) {
-        rr -= ctx->h_vals[j] * x[ctx->h_cols[j]];
-        s += fabs(ctx->h_vals[j] * x[ctx->h_cols[j]]);
-      }
-      r[i] = rr; act[i] = s;
-      rn += rr * rr; bn += b[i] * b[i];
     }
-    if (act[i] > amax) amax = act[i];
-  }
+}
+
+/* Residual of a solution. */
+typedef struct {
+  double omega;    /* componentwise backward error: max_i |r_i| / (|A||x| + |b|)_i over the rows that are not negligible */
+  double rel;      /* |r|/|b| */
+  double scaled;   /* |D r|/|D b|, D = 1/sqrt|a_ii|: close to the energy norm, and the one GMRES reduces */
+} cudss_error;
+
+/* r = b - A x. Returns 0 when out of memory. */
+static int cudss_residual(const ElmerCUDSS *ctx, const double *D, const double *x, const double *b,
+                          double *r, cudss_error *e)
+{
+  int i, w = ctx->is_complex ? 2 : 1;
+  double rn = 0.0, bn = 0.0, rs = 0.0, bs = 0.0, amax = 0.0;
+  double *act = (double *)malloc((size_t)(ctx->n > 0 ? ctx->n : 1) * sizeof(double));
+  if (!act) return 0;
+
+  cudss_matvec(ctx, x, r, act);
   for (i = 0; i < ctx->n; i++) {
-    double e = w == 2 ? hypot(r[2 * i], r[2 * i + 1]) : fabs(r[i]);
-    double s = act[i] > 1e-12 * amax ? act[i] : 1e-12 * amax;
-    if (s > 0.0 && e / s > omega) omega = e / s;
+    const double *bi = b + (size_t)w * i;
+    double *ri = r + (size_t)w * i, r2, b2;
+    ri[0] = bi[0] - ri[0]; r2 = ri[0] * ri[0]; b2 = bi[0] * bi[0];
+    if (w == 2) { ri[1] = bi[1] - ri[1]; r2 += ri[1] * ri[1]; b2 += bi[1] * bi[1]; }
+    act[i] += sqrt(b2);
+    if (act[i] > amax) amax = act[i];
+    rn += r2; bn += b2; rs += r2 * D[i] * D[i]; bs += b2 * D[i] * D[i];
+  }
+  e->omega = 0.0;
+  for (i = 0; i < ctx->n; i++) {
+    double q = w == 2 ? hypot(r[2 * (size_t)i], r[2 * (size_t)i + 1]) : fabs(r[i]);
+    double t = act[i] > 1e-12 * amax ? act[i] : 1e-12 * amax;
+    if (t > 0.0 && q / t > e->omega) e->omega = q / t;
   }
   free(act);
-  *rel = bn > 0.0 ? sqrt(rn / bn) : sqrt(rn);
-  return omega;
+  e->rel = bn > 0.0 ? sqrt(rn / bn) : sqrt(rn);
+  e->scaled = bs > 0.0 ? sqrt(rs / bs) : sqrt(rs);
+  return 1;
 }
 
 /* Destroy and null this context's per-factorization state: the three cuDSS matrix
@@ -343,6 +368,19 @@ static void cudss_teardown(ElmerCUDSS *ctx)
  * There is no value 1 (CUDSS_MTYPE_SYMMETRIC) implemented.
  */
 static int    cudss_host_threads = 1;
+
+/* Pivots below this size are replaced. cuDSS applies it to the matrix it has scaled itself, so it does not depend
+ * on the magnitude of the entries (measured: the same pivots are replaced after multiplying the matrix by 1e-10).
+ * The default of cuDSS (1e-13) lets the factors of an A-V system with circuits grow so much that the corrections
+ * stall. 0: that default. */
+static int cudss_set_pivot_epsilon(ElmerCUDSS *ctx)
+{
+  double eps = cudss_pivot_eps > 0.0 ? cudss_pivot_eps : 1.0e-13;
+
+  return cudss_ok(cudssConfigSet(ctx->config, CUDSS_CONFIG_PIVOT_EPSILON, &eps, sizeof(eps)),
+                  "cudssConfigSet(PIVOT_EPSILON)");
+}
+
 static double cudss_t_plan = 0.0;   /* time of the last analysis */
 
 static int cudss_analyse(ElmerCUDSS *ctx)
@@ -499,6 +537,12 @@ static ElmerCUDSS *cudss_factorize_impl(int n, int nnz, const int *rows,
     return NULL;
   }
 
+  ctx->upper = mtype == 2;
+  if (!cudss_set_pivot_epsilon(ctx)) {
+    cudss_teardown(ctx);
+    return NULL;
+  }
+
   /* The analysis runs on the host. With cuDSS's threading library in CUDSS_THREADING_LIB it uses
    * ELMER_CUDSS_THREADS threads, by default as many as there are ranks (they are waiting). */
   if (getenv("CUDSS_THREADING_LIB")) {
@@ -565,37 +609,195 @@ static int cudss_solve_once(ElmerCUDSS *ctx, int n, void *x, const void *b)
 }
 
 
-/* Solve, then refine against the matrix as assembled (the factors may hold the regularized
- * one). Stops at the tolerance, at the iteration limit, or when a step no longer helps. */
+/* t = u^H v, returned as (re, im) */
+static void cudss_dot(size_t n, int w, const double *u, const double *v, double *t)
+{
+  size_t i;
+  double re = 0.0, im = 0.0;
+  if (w == 2)
+    for (i = 0; i < n; i++) {
+      re += u[2 * i] * v[2 * i] + u[2 * i + 1] * v[2 * i + 1];
+      im += u[2 * i] * v[2 * i + 1] - u[2 * i + 1] * v[2 * i];
+    }
+  else
+    for (i = 0; i < n; i++) re += u[i] * v[i];
+  t[0] = re; t[1] = im;
+}
+
+/* v = v - t u */
+static void cudss_axmy(size_t n, int w, const double *t, const double *u, double *v)
+{
+  size_t i;
+  if (w == 2)
+    for (i = 0; i < n; i++) {
+      v[2 * i]     -= t[0] * u[2 * i] - t[1] * u[2 * i + 1];
+      v[2 * i + 1] -= t[0] * u[2 * i + 1] + t[1] * u[2 * i];
+    }
+  else
+    for (i = 0; i < n; i++) v[i] -= t[0] * u[i];
+}
+
+#define CUDSS_KRYLOV 10
+#define CUDSS_ACCEPT 1.0e-9      /* a larger scaled residual counts as a wrong solution */
+#define CUDSS_GOOD   1.0e-12     /* below this another cycle is not worth it */
+
+static int cudss_nsolve = 0;    /* solves with the factors for the current right-hand side */
+
+/* One cycle of flexible GMRES for A d = r with the factors as the preconditioner, minimizing |D(r - A d)|.
+ * shift, if not NULL, is added to the diagonal of A: regul*|a_ii|, as it was factorized.
+ * work holds 2*CUDSS_KRYLOV+1 vectors. inner, if not NULL, holds one more than that: then every step solves
+ * the regularized system accurately, with a cycle of its own, and not just with the factors.
+ * stop: absolute target for |D(r - A d)|. Returns the number of steps, or -1 on error.
+ * Real systems use the same arithmetic with zero imaginary parts. */
+static int cudss_gmres(ElmerCUDSS *ctx, int n, const double *D, const double *shift, const double *r, double *d,
+                       double *work, double *inner, const double *inner_shift, double stop)
+{
+  int w = ctx->is_complex ? 2 : 1, i, j, k, l;
+  size_t N = (size_t)n, L = N * w, q;
+  double *Q = work, *Z = work + (CUDSS_KRYLOV + 1) * L, t[2], beta, last;
+  double H[CUDSS_KRYLOV + 1][CUDSS_KRYLOV][2], g[CUDSS_KRYLOV + 1][2], c[CUDSS_KRYLOV][2], s[CUDSS_KRYLOV];
+
+  memset(d, 0, L * sizeof(double));
+  for (q = 0; q < L; q++) Q[q] = D[q / w] * r[q];
+  cudss_dot(N, w, Q, Q, t);
+  beta = sqrt(t[0]);
+  if (!(beta > 0.0)) return 0;
+  for (q = 0; q < L; q++) Q[q] /= beta;
+  memset(g, 0, sizeof(g)); g[0][0] = last = beta;
+
+  for (k = 0; k < CUDSS_KRYLOV && (k == 0 || cudss_nsolve < cudss_refine_max); k++) {
+    double *z = Z + k * L, *v = Q + (k + 1) * L, h, a, now;
+    for (q = 0; q < L; q++) d[q] = Q[k * L + q] / D[q / w];      /* d is scratch until the end */
+    if (inner) {
+      double *e = inner + (2 * CUDSS_KRYLOV + 1) * L;
+      memcpy(e, d, L * sizeof(double));
+      if (cudss_gmres(ctx, n, D, inner_shift, e, z, inner, NULL, NULL, 1.0e-14) < 0) return -1;
+    } else {
+      cudss_nsolve++;
+      if (!cudss_solve_once(ctx, n, z, d)) return -1;
+    }
+    cudss_matvec(ctx, z, v, NULL);
+    for (q = 0; q < L; q++) v[q] = D[q / w] * (shift ? v[q] + shift[q / w] * z[q] : v[q]);
+    for (i = 0; i < 2; i++)                                     /* Gram-Schmidt, twice */
+      for (j = 0; j <= k; j++) {
+        cudss_dot(N, w, Q + j * L, v, t);
+        cudss_axmy(N, w, t, Q + j * L, v);
+        if (i == 0) { H[j][k][0] = t[0]; H[j][k][1] = t[1]; } else { H[j][k][0] += t[0]; H[j][k][1] += t[1]; }
+      }
+    cudss_dot(N, w, v, v, t);
+    h = sqrt(t[0]);
+    if (!isfinite(h)) return -1;
+    if (h > 0.0) for (q = 0; q < L; q++) v[q] /= h;
+    for (j = 0; j < k; j++) {                                   /* earlier rotations: [conj(c) s; -s c] */
+      double *x = H[j][k], *y = H[j + 1][k], xr = x[0], xi = x[1], yr = y[0], yi = y[1];
+      x[0] = c[j][0] * xr + c[j][1] * xi + s[j] * yr; x[1] = c[j][0] * xi - c[j][1] * xr + s[j] * yi;
+      y[0] = -s[j] * xr + c[j][0] * yr - c[j][1] * yi; y[1] = -s[j] * xi + c[j][0] * yi + c[j][1] * yr;
+    }
+    a = sqrt(H[k][k][0] * H[k][k][0] + H[k][k][1] * H[k][k][1] + h * h);
+    if (!(a > 0.0)) break;                                      /* the factors return nothing new */
+    c[k][0] = H[k][k][0] / a; c[k][1] = H[k][k][1] / a; s[k] = h / a;
+    H[k][k][0] = a; H[k][k][1] = 0.0;
+    t[0] = g[k][0]; t[1] = g[k][1];
+    g[k][0] = c[k][0] * t[0] + c[k][1] * t[1]; g[k][1] = c[k][0] * t[1] - c[k][1] * t[0];
+    g[k + 1][0] = -s[k] * t[0]; g[k + 1][1] = -s[k] * t[1];
+    now = hypot(g[k + 1][0], g[k + 1][1]);
+    if (now <= stop || now <= 1e-10 * beta || h == 0.0 || (now < 1e-3 * beta && now > 0.5 * last)) { k++; break; }
+    last = now;
+  }
+
+  memset(d, 0, L * sizeof(double));
+  for (j = k - 1; j >= 0; j--) {
+    for (l = j + 1; l < k; l++) {
+      g[j][0] -= H[j][l][0] * g[l][0] - H[j][l][1] * g[l][1];
+      g[j][1] -= H[j][l][0] * g[l][1] + H[j][l][1] * g[l][0];
+    }
+    g[j][0] /= H[j][j][0]; g[j][1] /= H[j][j][0];
+    t[0] = -g[j][0]; t[1] = -g[j][1];
+    cudss_axmy(N, w, t, Z + j * L, d);
+  }
+  return k;
+}
+
+/* Solve, and correct the solution with GMRES and the same factors. cuDSS replaces pivots that are too small,
+ * which plain refinement cannot undo. First for the regularized system, then for the matrix as assembled, with
+ * the regularized system as the preconditioner, until the residual no longer drops. An A-V system without a
+ * gauge leaves a part of the solution open: solving the regularized system accurately in every step keeps that
+ * part small. Returns 0 on failure, 1, or 2 when the solution is not accurate. */
 static int cudss_solve_refined(ElmerCUDSS *ctx, int n, double *x, const double *b)
 {
-  size_t i, m = (size_t)n * (ctx && ctx->is_complex ? 2 : 1);
-  double *r, *d, *y, w0, w1, r0, r1, t0 = cudss_now();
-  int it = 0;
+  int w = ctx && ctx->is_complex ? 2 : 1, i, j, ok = 0;
+  size_t q, m = (size_t)n * w;
+  double *r, *d, *y, *s, *D, *shift, *work = NULL, bs = 0.0, dn, xn, t0 = cudss_now();
+  double tol = cudss_refine_tol < CUDSS_ACCEPT ? cudss_refine_tol : CUDSS_ACCEPT;
+  cudss_error e0, e1, e2;
 
-  if (!cudss_solve_once(ctx, n, x, b)) return 0;
-  if (!ctx->h_vals) return 1;
-  r = (double *)malloc(m * sizeof(double)); d = (double *)malloc(m * sizeof(double)); y = (double *)malloc(m * sizeof(double));
-  if (!r || !d || !y) { free(r); free(d); free(y); return 0; }
-
-  w0 = w1 = cudss_residual(ctx, x, b, r, &r0); r1 = r0;
-  while (it < cudss_refine_max && !(w1 <= cudss_refine_tol)) {
-    double w2, r2;
-    if (!cudss_solve_once(ctx, n, d, r)) { free(r); free(d); free(y); return 0; }
-    for (i = 0; i < m; i++) y[i] = x[i] + d[i];
-    w2 = cudss_residual(ctx, y, b, r, &r2);
-    if (!(w2 < w1)) break;
-    memcpy(x, y, m * sizeof(double)); it++;
-    r1 = r2;
-    if (w2 > 0.5 * w1) { w1 = w2; break; }
-    w1 = w2;
+  if (!ctx || !ctx->h_vals || n < 1 || cudss_refine_max < 1) {
+    if (!cudss_solve_once(ctx, n, x, b)) return 0;
+    if (!ctx->h_vals || n < 1) return 1;
+    ok = 1;                               /* x is the solution of the factors alone */
   }
-  free(r); free(d); free(y);
-  printf("CUDSS: refinement steps %d, backward error %.2e -> %.2e, |r|/|b| %.2e -> %.2e, solve time %.3f s\n",
-         it, w0, w1, r0, r1, cudss_now() - t0);
+  r = (double *)malloc(m * sizeof(double)); d = (double *)malloc(m * sizeof(double));
+  y = (double *)malloc(m * sizeof(double)); s = (double *)malloc(m * sizeof(double));
+  D = (double *)malloc((size_t)n * sizeof(double)); shift = (double *)malloc((size_t)n * sizeof(double));
+  if (cudss_refine_max > 0) work = (double *)malloc((4 * CUDSS_KRYLOV + 3) * m * sizeof(double));
+  if (!r || !d || !y || !s || !D || !shift || (cudss_refine_max > 0 && !work)) {
+    fprintf(stderr, "CUDSS_SolveSystem: out of host memory\n");
+    ok = 0;
+    goto done;
+  }
+
+  for (i = 0; i < n; i++) {               /* rows of the circuit equations can have a zero diagonal */
+    double a, big = 0.0, dia = 0.0;
+    for (j = ctx->h_rows[i]; j < ctx->h_rows[i + 1]; j++) {
+      const double *v = ctx->h_vals + (size_t)w * j;
+      a = w == 2 ? hypot(v[0], v[1]) : fabs(v[0]);
+      if (a > big) big = a;
+      if (ctx->h_cols[j] == i) dia = a;
+    }
+    shift[i] = cudss_regul * dia;
+    D[i] = dia > 0.0 ? 1.0 / sqrt(dia) : big > 0.0 ? 1.0 / sqrt(big) : 1.0;
+  }
+  for (q = 0; q < m; q++) bs += D[q / w] * D[q / w] * b[q] * b[q];
+  bs = sqrt(bs);
+  if (!ok) {
+    cudss_nsolve = 0;
+    if (cudss_gmres(ctx, n, D, shift, b, x, work, NULL, NULL, 1.0e-14 * bs) < 0) goto done;
+  }
+  ok = 0;
+  if (!cudss_residual(ctx, D, x, b, r, &e0)) goto done;
+  e1 = e0;
+  if (!isfinite(e0.scaled)) {
+    fprintf(stderr, "CUDSS_SolveSystem: solution is not finite\n");
+    goto done;
+  }
+
+  while (cudss_nsolve < cudss_refine_max && e1.scaled > tol && e1.scaled > CUDSS_GOOD) {
+    int k = cudss_gmres(ctx, n, D, NULL, r, d, work, cudss_regul > 0.0 ? work + (2 * CUDSS_KRYLOV + 1) * m : NULL, shift,
+                        tol * bs);
+    if (k < 0) goto done;
+    if (k == 0) break;
+    for (dn = 0.0, xn = 0.0, q = 0; q < m; q++) {
+      dn += d[q] * d[q] / (D[q / w] * D[q / w]);
+      xn += x[q] * x[q] / (D[q / w] * D[q / w]);
+      y[q] = x[q] + d[q];
+    }
+    if (!cudss_residual(ctx, D, y, b, s, &e2)) goto done;
+    if (!(e2.scaled < e1.scaled)) break;
+    /* A singular system whose right-hand side does not quite fit it (a coil current that is not divergence free):
+     * GMRES can still lower a tiny residual, but only with a huge part of the null space. Keep the solution. */
+    if (dn > 100.0 * xn && e1.scaled <= CUDSS_ACCEPT) break;
+    memcpy(x, y, m * sizeof(double)); memcpy(r, s, m * sizeof(double));
+    j = e2.scaled > 0.5 * e1.scaled;      /* no longer drops */
+    e1 = e2;
+    if (j) break;
+  }
+  ok = e1.scaled <= CUDSS_ACCEPT || e1.omega <= CUDSS_GOOD ? 1 : 2;   /* omega: an ill-conditioned but well solved system */
+  printf("CUDSS: refinement steps %d, backward error %.2e -> %.2e, |r|/|b| %.2e -> %.2e, scaled %.2e -> %.2e, solve time %.3f s\n",
+         cudss_refine_max > 0 ? cudss_nsolve : 0, e0.omega, e1.omega, e0.rel, e1.rel, e0.scaled, e1.scaled, cudss_now() - t0);
   fflush(stdout);
-  if (!isfinite(w1)) { fprintf(stderr, "CUDSS_SolveSystem: solution is not finite\n"); return 0; }
-  return 1;
+done:
+  free(r); free(d); free(y); free(s); free(D); free(shift); free(work);
+  return ok;
 }
 
 static int cudss_solve_impl(ElmerCUDSS *ctx, int n, void *x, const void *b)
@@ -846,6 +1048,8 @@ static int cudss_dfactorize_gathered(ElmerCUDSS **ctxp, int nglob, int nloc, int
   int *G = NULL, *gr = NULL, *gc = NULL;
   double *gv = NULL, t0 = cudss_now(), t1;
   const char *what = "analysis+factorization";
+  int npiv = -1;
+  size_t got = 0;
 
   MPI_Comm_rank(comm, &rank); MPI_Comm_size(comm, &size);
   if (rank == 0) {
@@ -903,7 +1107,7 @@ static int cudss_dfactorize_gathered(ElmerCUDSS **ctxp, int nglob, int nloc, int
       if (same) {
         memcpy(ctx->cnt, cnt, size * sizeof(int)); memcpy(ctx->dsp, dsp, size * sizeof(int));
         memcpy(ctx->h_vals, gv, (size_t)(gr[nglob] - 1) * w * sizeof(double));
-        ok = cudss_upload_vals(ctx) &&
+        ok = cudss_set_pivot_epsilon(ctx) && cudss_upload_vals(ctx) &&
              cudss_ok(cudssExecute(ctx->handle, reuse_pivoting ? CUDSS_PHASE_REFACTORIZATION : CUDSS_PHASE_FACTORIZATION,
                           ctx->config, ctx->data, ctx->Amat, ctx->xmat, ctx->bmat), "cudssExecute(numeric refactor)");
         what = "factorization only";
@@ -927,8 +1131,9 @@ static int cudss_dfactorize_gathered(ElmerCUDSS **ctxp, int nglob, int nloc, int
 timed:
     if (ok) {
       cudssExecute(ctx->handle, CUDSS_PHASE_SOLVE, ctx->config, ctx->data, ctx->Amat, ctx->xmat, ctx->bmat); /* waits for the factors */
-      printf("CUDSS: n=%d nnz=%d %s, gather %.3f s, %s %.3f s (analysis %.3f s), regularization %.1e\n", nglob, gr[nglob] - 1,
-             is_complex ? "complex" : "real", t1 - t0, what, cudss_now() - t1, fresh ? cudss_t_plan : 0.0, cudss_regul);
+      if (cudssDataGet(ctx->handle, ctx->data, CUDSS_DATA_NPIVOTS, &npiv, sizeof(npiv), &got) != CUDSS_STATUS_SUCCESS) npiv = -1;
+      printf("CUDSS: n=%d nnz=%d %s, gather %.3f s, %s %.3f s (analysis %.3f s), regularization %.1e, pivots replaced %d\n", nglob, gr[nglob] - 1,
+             is_complex ? "complex" : "real", t1 - t0, what, cudss_now() - t1, fresh ? cudss_t_plan : 0.0, cudss_regul, npiv);
       fflush(stdout);
     }
   }
