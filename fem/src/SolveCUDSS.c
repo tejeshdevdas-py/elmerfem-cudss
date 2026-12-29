@@ -126,6 +126,20 @@ static size_t cudss_device_free(void)
   return avail;
 }
 
+/* cudssDestroy unloads the threading library of CUDSS_THREADING_LIB. The worker threads of its OpenMP
+ * runtime are still alive then and crash, so keep the library loaded until the process ends. */
+static void cudss_keep_threading_lib(void)
+{
+  static int done = 0;
+  const char *lib = getenv("CUDSS_THREADING_LIB");
+  if (done++ || !lib) return;
+#ifdef _WIN32
+  LoadLibraryA(lib);
+#else
+  dlopen(lib, RTLD_LAZY);
+#endif
+}
+
 static void cudss_memory_hint(void)
 {
   fprintf(stderr, "CUDSS_SolveSystem: not enough GPU memory (%.2f GB free). %s\n", cudss_device_free() / CUDSS_GB,
@@ -484,6 +498,7 @@ static ElmerCUDSS *cudss_factorize_impl(int n, int nnz, const int *rows,
     const char *e = getenv("ELMER_CUDSS_THREADS");
     int nt = e ? atoi(e) : cudss_host_threads;
     if (nt < 1) nt = 1;
+    cudss_keep_threading_lib();
     if (!cudss_ok(cudssSetThreadingLayer(ctx->handle, NULL), "cudssSetThreadingLayer") ||
         !cudss_ok(cudssConfigSet(ctx->config, CUDSS_CONFIG_HOST_NTHREADS, &nt, sizeof(nt)), "cudssConfigSet(HOST_NTHREADS)")) {
       cudss_teardown(ctx);
