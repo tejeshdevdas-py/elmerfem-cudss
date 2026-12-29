@@ -139,9 +139,8 @@ solved with 8.7 GB usable.
 - The matrix and its factors have to fit in the memory of one GPU, or in RAM with the hybrid memory mode.
   That mode does not work with several GPUs.
 - `Mumps Regularize Nodal Dofs = False` is not supported with cuDSS.
-- 1495 of 1505 regression tests pass. The other 10 fail in the same way without the solver changes.
-  That run was before the hybrid memory mode was added. The 52 cuDSS and MUMPS tests pass with the
-  current version.
+- 1497 of 1507 regression tests pass with the current version, including all cuDSS and MUMPS tests. The other
+  10 also fail without the solver changes: 6 mesh partitioning tests and 4 circuit and eddy current tests.
 - cuDSS is proprietary NVIDIA software. Check its licence against the GPL before you distribute a build.
 
 ## Get started
