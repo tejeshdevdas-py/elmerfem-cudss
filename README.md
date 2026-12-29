@@ -47,7 +47,8 @@ serves all processes.
 | | TRAFOLO/elmerfem | This fork |
 |---|---|---|
 | **Parallel cuDSS runs** | Designed for one GPU per process | One GPU in total: the matrix is gathered on the first process |
-| **A-V systems without a gauge** | No regularization with cuDSS | Diagonal regularization, then iterative refinement on the original matrix |
+| **A-V systems without a gauge** | No regularization with cuDSS | Diagonal regularization, then GMRES corrections on the original matrix |
+| **Inaccurate solution** | The run continues | The run stops with an error |
 | **Exact zeros in the matrix** | Sent to the GPU | Left out with `Mumps Drop Zeros` |
 | **Nonlinear iterations** | New analysis when the matrix is rebuilt | In parallel runs, analysis reused while the sparsity pattern stays the same |
 | **Models too large for the GPU** | The run stops | Switches by itself to a hybrid mode that keeps part of the factors in normal RAM |
@@ -64,7 +65,7 @@ diodes and switches, laminated cores, MUMPS and heat transfer. See
 ### How it works
 
 The chart shows a parallel run. Every process builds its part of the matrix, but only the first one
-uses the GPU. The teal dashed line is the refinement loop, the gray one the next iteration or time step.
+uses the GPU. The teal dashed line is the correction loop, the gray one the next iteration or time step.
 
 <p align="center">
   <picture>
@@ -82,23 +83,48 @@ Time for the complete run in seconds, with 4 processes. Median of 3 runs.
 
 | Model | Elements | Iterative | MUMPS | cuDSS |
 |---|--:|--:|--:|--:|
-| Two-limb inductor, harmonic | 335,000 | – | 209.9 | **142.2** |
-| Differential mode choke, harmonic | 161,000 | **13.9** | 24.0 | 15.7 |
-| Foil winding with busbars, harmonic | 123,000 | – | 20.5 | **18.7** |
-| Planar inductor, harmonic | 92,000 | – | 7.8 | **6.4** |
-| Three-phase inductor, harmonic, nonlinear | 50,000 | **22.0** | 33.6 | 26.1 |
-| Flyback transformer, transient | 31,000 | 50.0 | 157.8 | **49.7** |
+| Two-limb inductor, harmonic | 335,000 | – | 209.9 | **132.0** |
+| Differential mode choke, harmonic | 161,000 | **13.9** | 24.0 | 15.9 |
+| Foil winding with busbars, harmonic | 123,000 | – | 20.5 | **18.0** |
+| Planar inductor, harmonic | 92,000 | – | 7.8 | **6.6** |
+| Three-phase inductor, harmonic, nonlinear | 50,000 | **22.0** | 33.6 | 24.7 |
+| Flyback transformer, transient | 31,000 | **50.0** | 157.8 | 99.9 |
 | Toroidal inductor, harmonic | 15,000 | **1.2** | 1.6 | 1.6 |
 
 - **When it helps:** large models that need a direct solver. Where the iterative solver converges
   well, it is as fast or faster.
-- **Accuracy:** cuDSS and MUMPS agree to within 1e-6 on circuit values, energies and losses.
+- **Accuracy:** see [Accuracy](#accuracy).
 - **Precision:** double (64-bit) for all three solvers. The cuDSS interface has no single-precision mode.
+- **Cost of the accuracy:** the flyback transformer took 49.7 s with cuDSS before the GMRES corrections. The other
+  times changed by less than 8 %.
 - **GPU memory:** the largest model used about 6.5 GB.
 - **Not firm:** the foil winding, where the MUMPS and cuDSS times overlap from run to run.
 
 Measured on a Ryzen 9 7950X with an RTX 5060 Ti 16 GB, Windows 11, MUMPS 4.10.0 and cuDSS 1.0.0.
-Other programs were running. "–" means the iterative solver was not tried.
+Other programs were running. The cuDSS times are newer than the others. "–" means the iterative solver was not tried.
+
+### Accuracy
+
+cuDSS replaces pivots that are too small for a stable factorization. In A-V models with circuits this can make the
+first solution wrong. The solver corrects it with GMRES, which uses the same factors and the original matrix. If the
+scaled residual stays above 1e-9, the run stops with an error and suggests MUMPS.
+
+Before this correction, two planar transformer models gave wrong voltages without a warning. If you used an earlier
+version of this branch, repeat those runs.
+
+All 69 cases of 32 magnetic models were run with cuDSS on 4 processes. None failed or stopped. 20 of the models
+were also run with MUMPS. Largest relative difference in energies, losses, currents and voltages:
+
+| Models | Difference | |
+|---|--:|---|
+| 16 models | 1.3e-7 | Harmonic and transient |
+| Autotransformer, harmonic | 1e-5 | |
+| Dual active bridge, transient | 1e-5 | Except one switching step, see [Known limits](#known-limits) |
+| Flyback transformer, transient | 2.4e-4 | Voltages near two switching steps. Energies and losses: 3e-6 |
+| Planar transformer, transient | 3e-6 | Compared for 13 of 25 steps, with a regularization of 1e-12 for MUMPS. With 1e-10, voltages from MUMPS are up to 18 % off |
+
+The other 12 models agree to within 1e-9 with stored results that were computed with MUMPS. The electric
+energy is left out: in A-V models without a gauge it is not unique.
 
 ### Use cuDSS in a case
 
@@ -110,8 +136,14 @@ Mumps Drop Zeros = Logical True
 Use Tree Gauge = Logical False
 ```
 
-cuDSS reads four MUMPS keywords: the two above, `Mumps Refinement Max Iterations` and
-`Mumps Refinement Tolerance`. It ignores the others.
+cuDSS reads four MUMPS keywords and ignores the others: the two above, `Mumps Refinement Tolerance`, and
+`Mumps Refinement Max Iterations`. For cuDSS, the last one limits the number of solves with the factors. Its default is
+50, and values from 1 to 19 count as 20.
+
+| Optional setting | Effect |
+|---|---|
+| `cuDSS Pivot Epsilon = Real 1e-10` | Size below which cuDSS replaces a pivot, relative to the matrix. This is the default; 0 uses cuDSS's own |
+| `Linear System Abort Not Converged = Logical False` | Only warn when the solution is not accurate |
 
 | Environment variable | Effect |
 |---|---|
@@ -139,13 +171,19 @@ solved with 8.7 GB usable.
 ### Known limits
 
 - Tested on Windows with one GPU. Linux, macOS and the multi-GPU mode are untested with these changes.
+- The multi-GPU mode does not correct the solution or check its accuracy.
+- Very short time steps: in a dual active bridge with a switching step of 1e-12 s, voltages were up to 15 % off in
+  that step. The accuracy check does not notice this.
+- A matrix declared as positive definite has to be symmetric. If it is not, the solution is wrong and the accuracy
+  check does not notice it.
 - Built only with `COMPILE_CUDSS_COMMLAYER=FALSE`, as in the build steps below. The default, `TRUE`, also
   builds the multi-GPU communication layer. It needs a CUDA compiler and is untested.
 - The matrix and its factors have to fit in the memory of one GPU, or in RAM with the hybrid memory mode.
   That mode does not work with several GPUs.
 - `Mumps Regularize Nodal Dofs = False` is not supported with cuDSS.
 - 1501 of 1507 regression tests pass, including all cuDSS and MUMPS tests. This counts a full run on Windows and a
-  rerun of 4 circuit and eddy current tests whose files were corrected after it. The other 6 are mesh partitioning
+  rerun of 4 circuit and eddy current tests whose files were corrected after it. After the GMRES corrections were
+  added, only the 36 tests of the direct solvers were run again, and all pass. The other 6 are mesh partitioning
   tests. They also fail without the solver changes: METIS uses the random numbers of the C library, so on Windows it
   splits the mesh differently from the reference values.
 - cuDSS is proprietary NVIDIA software. Check its licence against the GPL before you distribute a build.
