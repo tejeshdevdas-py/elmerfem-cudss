@@ -126,9 +126,10 @@ factors in normal RAM. Models that fit run at full speed as before. The log says
 | `cuDSS Hybrid Memory = Logical True` | Always use the hybrid mode |
 | `cuDSS Hybrid Memory = Logical False` | Never use it: the run stops if the memory is not enough |
 
-The hybrid mode is slower. For the two-limb inductor, held to 2.5 GB, the complete run took 149 s instead of
-130 s (one run each) and used 3.5 GB of GPU memory instead of 6.3 GB, with the same results to within 1e-11.
-A test system with 729,000 complex unknowns that needs 14.4 GB was solved with 8.7 GB usable.
+The hybrid mode is slower. For the two-limb inductor, held to 2.5 GB, the complete run took 145 s instead of
+134 s (one run each) and used 3.1 GB of GPU memory instead of 6.2 GB. The results agree to within 1e-11, except
+for one energy value close to zero (2e-7). A test system with 729,000 complex unknowns that needs 14.4 GB was
+solved with 8.7 GB usable.
 
 ### Known limits
 
@@ -139,8 +140,8 @@ A test system with 729,000 complex unknowns that needs 14.4 GB was solved with 8
   That mode does not work with several GPUs.
 - `Mumps Regularize Nodal Dofs = False` is not supported with cuDSS.
 - 1495 of 1505 regression tests pass. The other 10 fail in the same way without the solver changes.
-  That run was before the hybrid memory mode was added. The 52 cuDSS and MUMPS tests pass with the mode, but
-  have not been run again since the switch became automatic.
+  That run was before the hybrid memory mode was added. The 52 cuDSS and MUMPS tests pass with the
+  current version.
 - cuDSS is proprietary NVIDIA software. Check its licence against the GPL before you distribute a build.
 
 ## Get started
