@@ -41,6 +41,8 @@ serves all processes.
 > The new code is on the branch
 > [`cudss-single-gpu`](https://github.com/tejeshdevdas-py/elmerfem-cudss/tree/cudss-single-gpu). It is
 > experimental and not merged into `trafolo`.
+>
+> This is a separate development fork, not a TRAFOLO release. TRAFOLO decides whether to use any of it.
 
 | | TRAFOLO/elmerfem | This fork |
 |---|---|---|
@@ -51,6 +53,9 @@ serves all processes.
 | **Models too large for the GPU** | The run stops | Switches by itself to a hybrid mode that keeps part of the factors in normal RAM |
 | **Analysis on the CPU** | Threading not set up | Several threads, if the cuDSS threading library is available |
 | **Build** | Needs the CUDA toolkit package | Needs it only for the multi-GPU communication layer |
+
+Three regression test files are also corrected, on both branches: one had an outdated reference value and two had
+unsuitable solver settings. The solver code is not changed for them.
 
 Everything else is the same as in TRAFOLO's fork: foil and flat wire coils, winding homogenization,
 diodes and switches, laminated cores, MUMPS and heat transfer. See
