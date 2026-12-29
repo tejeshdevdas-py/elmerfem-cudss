@@ -72,6 +72,7 @@ Time for the complete run in seconds, with 4 processes. Median of 3 runs.
 - **When it helps:** large models that need a direct solver. Where the iterative solver converges
   well, it is as fast or faster.
 - **Accuracy:** cuDSS and MUMPS agree to within 1e-6 on circuit values, energies and losses.
+- **Precision:** double (64-bit) for all three solvers. The cuDSS interface has no single-precision mode.
 - **GPU memory:** the largest model used about 6.5 GB.
 - **Not firm:** the foil winding, where the MUMPS and cuDSS times overlap from run to run.
 
