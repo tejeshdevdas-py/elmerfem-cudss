@@ -55,6 +55,21 @@ Everything else is the same as in TRAFOLO's fork: foil and flat wire coils, wind
 diodes and switches, laminated cores, MUMPS and heat transfer. See
 [README-TRAFOLO.md](README-TRAFOLO.md) for that list.
 
+### How it works
+
+The chart shows a parallel run. Every process builds its part of the matrix, but only the first one
+uses the GPU. The teal dashed line is the refinement loop, the gray one the next iteration or time step.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/cudss-flow-dark.svg">
+    <img src="docs/cudss-flow-light.svg" alt="Flow chart: every process assembles its rows, the first process gathers and prepares the matrix, the GPU factorizes and solves it, the first process checks the error and has the GPU correct it, and the solution goes back to all processes." width="680">
+  </picture>
+</p>
+
+Regularization needs `Mumps Diagonal Regularization` in the case file. The right-hand side is gathered
+in the same way before each solve. The multi-GPU mode works differently and is not shown.
+
 ## Results
 
 Time for the complete run in seconds, with 4 processes. Median of 3 runs.
