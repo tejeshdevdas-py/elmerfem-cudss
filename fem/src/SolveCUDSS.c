@@ -378,9 +378,12 @@ static int cudss_set_device_limit(ElmerCUDSS *ctx, double budget)
 }
 
 /* Analysis and factorization. By default the system is analysed for device memory only, and again for
- * the hybrid memory mode if the factors turn out not to fit. */
-static int cudss_analyse_factorize(ElmerCUDSS *ctx)
+ * the hybrid memory mode if the factors turn out not to fit. The first analysis is skipped if the last
+ * system of (nearly) this size needed more than can be used now: Elmer solves similar systems in turn. */
+static int cudss_analyse_factorize(ElmerCUDSS *ctx, int nnz)
 {
+  static int last_n = 0, last_nnz = 0;
+  static double last_need = 0.0;
   double budget, t = cudss_now();
   int64_t est[16] = {0};
   size_t got = 0;
@@ -391,15 +394,19 @@ static int cudss_analyse_factorize(ElmerCUDSS *ctx)
   ctx->hybrid = cudss_hybrid == 1;
   budget = ctx->dev_limit > 0.0 ? ctx->dev_limit * CUDSS_GB : 0.9 * (double)cudss_device_free();
 
-  if (!cudss_analyse(ctx)) return 0;
-  if (cudss_hybrid == -1 &&
-      cudssDataGet(ctx->handle, ctx->data, CUDSS_DATA_MEMORY_ESTIMATES, est, sizeof(est), &got) == CUDSS_STATUS_SUCCESS &&
-      (double)est[1] > budget) {             /* est[1]: peak device memory */
-    printf("CUDSS: %.3f GB of GPU memory needed, %.3f GB can be used: switching to the hybrid memory mode\n",
-           est[1] / CUDSS_GB, budget / CUDSS_GB);
-    ctx->hybrid = 1;
+  if (cudss_hybrid == -1 && !(ctx->n == last_n && abs(nnz - last_nnz) <= nnz / 1000 && last_need > budget)) {
     if (!cudss_analyse(ctx)) return 0;
+    last_need = 0.0;
+    if (cudssDataGet(ctx->handle, ctx->data, CUDSS_DATA_MEMORY_ESTIMATES, est, sizeof(est), &got) == CUDSS_STATUS_SUCCESS) {
+      last_n = ctx->n; last_nnz = nnz; last_need = (double)est[1];     /* peak device memory */
+    }
   }
+  if (cudss_hybrid == -1 && last_need > budget) {
+    printf("CUDSS: %.3f GB of GPU memory needed, %.3f GB can be used: switching to the hybrid memory mode\n",
+           last_need / CUDSS_GB, budget / CUDSS_GB);
+    ctx->hybrid = 1;
+  }
+  if ((cudss_hybrid != -1 || ctx->hybrid) && !cudss_analyse(ctx)) return 0;
   cudss_t_plan = cudss_now() - t;
   if (ctx->hybrid && !cudss_set_device_limit(ctx, budget)) return 0;
 
@@ -522,7 +529,7 @@ static ElmerCUDSS *cudss_factorize_impl(int n, int nnz, const int *rows,
     return NULL;
   }
 
-  if (!cudss_analyse_factorize(ctx)) {
+  if (!cudss_analyse_factorize(ctx, nnz)) {
     cudss_teardown(ctx);
     return NULL;
   }
