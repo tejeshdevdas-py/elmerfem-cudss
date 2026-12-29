@@ -48,6 +48,7 @@ serves all processes.
 | **A-V systems without a gauge** | No regularization with cuDSS | Diagonal regularization, then iterative refinement on the original matrix |
 | **Exact zeros in the matrix** | Sent to the GPU | Left out with `Mumps Drop Zeros` |
 | **Nonlinear iterations** | New analysis when the matrix is rebuilt | In parallel runs, analysis reused while the sparsity pattern stays the same |
+| **Models too large for the GPU** | The run stops | Switches by itself to a hybrid mode that keeps part of the factors in normal RAM |
 | **Analysis on the CPU** | Threading not set up | Several threads, if the cuDSS threading library is available |
 | **Build** | Needs the CUDA toolkit package | Needs it only for the multi-GPU communication layer |
 
@@ -113,14 +114,33 @@ cuDSS reads four MUMPS keywords: the two above, `Mumps Refinement Max Iterations
 | `ELMER_CUDSS_THREADS` | Number of those threads. Default: the number of processes |
 | `ELMER_CUDSS_MGMN` | Set it to use the multi-GPU mode, with one GPU per process |
 
+### Models that do not fit in GPU memory
+
+This is automatic. After the analysis, cuDSS reports how much GPU memory the model needs. If that is more
+than 90 % of the free GPU memory, the solver switches to cuDSS's hybrid memory mode, which keeps part of the
+factors in normal RAM. Models that fit run at full speed as before. The log says when it switches.
+
+| Optional setting | Effect |
+|---|---|
+| `cuDSS Device Memory Limit = Real 8.0` | GPU memory in GB that cuDSS may use, instead of 90 % of what is free |
+| `cuDSS Hybrid Memory = Logical True` | Always use the hybrid mode |
+| `cuDSS Hybrid Memory = Logical False` | Never use it: the run stops if the memory is not enough |
+
+The hybrid mode is slower. For the two-limb inductor, held to 2.5 GB, the complete run took 149 s instead of
+130 s (one run each) and used 3.5 GB of GPU memory instead of 6.3 GB, with the same results to within 1e-11.
+A test system with 729,000 complex unknowns that needs 14.4 GB was solved with 8.7 GB usable.
+
 ### Known limits
 
 - Tested on Windows with one GPU. Linux, macOS and the multi-GPU mode are untested with these changes.
 - Built only with `COMPILE_CUDSS_COMMLAYER=FALSE`, as in the build steps below. The default, `TRUE`, also
   builds the multi-GPU communication layer. It needs a CUDA compiler and is untested.
-- The whole matrix has to fit in the memory of one GPU, together with its factors.
+- The matrix and its factors have to fit in the memory of one GPU, or in RAM with the hybrid memory mode.
+  That mode does not work with several GPUs.
 - `Mumps Regularize Nodal Dofs = False` is not supported with cuDSS.
 - 1495 of 1505 regression tests pass. The other 10 fail in the same way without the solver changes.
+  That run was before the hybrid memory mode was added. The 52 cuDSS and MUMPS tests pass with the mode, but
+  have not been run again since the switch became automatic.
 - cuDSS is proprietary NVIDIA software. Check its licence against the GPL before you distribute a build.
 
 ## Get started
