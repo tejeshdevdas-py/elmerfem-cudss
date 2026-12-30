@@ -49,6 +49,8 @@ serves all processes.
 | **Parallel cuDSS runs** | Designed for one GPU per process | One GPU in total: the matrix is gathered on the first process |
 | **A-V systems without a gauge** | No regularization with cuDSS | Diagonal regularization, then GMRES corrections on the original matrix |
 | **Inaccurate solution** | The run continues | The run stops with an error |
+| **Solver active on some processes only** | The run stops or crashes (from the code, not tested) | Works |
+| **"Positive definite" set for a matrix that is not symmetric, serial run** | Wrong solution without a warning (from the code, not tested) | A warning, and the matrix is solved as a general one |
 | **Single precision** | Not available | Optional: factors in 32-bit, corrected in 64-bit, with a switch back to double |
 | **Exact zeros in the matrix** | Sent to the GPU | Left out with `Mumps Drop Zeros` |
 | **Nonlinear iterations** | New analysis when the matrix is rebuilt | In parallel runs, analysis reused while the sparsity pattern and the number of processes stay the same |
@@ -109,7 +111,8 @@ Other programs were running. The cuDSS times are newer than the others. "–" me
 
 cuDSS replaces pivots that are too small for a stable factorization. In A-V models with circuits this can make the
 first solution wrong. The solver corrects it with GMRES, which uses the same factors and the original matrix. If the
-scaled residual stays above 1e-9, the run stops with an error and suggests MUMPS.
+scaled residual stays above 1e-9, the run stops with an error and suggests MUMPS. For an ill-conditioned system the
+limit is 1e-4, if the componentwise backward error is below 1e-12.
 
 Before this correction, two planar transformer models gave wrong voltages without a warning. If you used an earlier
 version of this branch, repeat those runs.
@@ -121,7 +124,7 @@ were also run with MUMPS. Largest relative difference in energies, losses, curre
 |---|--:|---|
 | 17 models | 4e-7 | Harmonic and transient |
 | Dual active bridge, transient | 2e-5 | Except one switching step, see [Known limits](#known-limits) |
-| Flyback transformer, transient | 5e-4 | Voltages near two switching steps. Energies and losses: 6e-6 |
+| Flyback transformer, transient | 5e-4 | Voltages near two switching steps, and the proximity loss in one of them. Other energies and losses: 6e-6 |
 | Planar transformer, transient | 4e-4 | Voltages near a switching step. Compared for 13 of 25 steps, with a regularization of 1e-12 for MUMPS. With 1e-10, voltages from MUMPS are up to 18 % off |
 
 The other 12 models agree to within 1e-9 with stored results that were computed with MUMPS. The electric
@@ -207,22 +210,26 @@ solved with 8.7 GB usable.
 ### Known limits
 
 - Tested on Windows with one GPU. Linux, macOS and the multi-GPU mode are untested with these changes.
-- The multi-GPU mode does not correct the solution or check its accuracy.
+- The multi-GPU mode does not correct the solution or check its accuracy. It does not support a solver that is active
+  on some processes only.
 - Very short time steps: in a dual active bridge with a switching step of 1e-12 s, voltages were up to 60 % off in
   that step (15 % with a pivot epsilon of 1e-10). The accuracy check does not notice this.
 - Voltages close to zero at a switching step: in a transient planar transformer they were up to 2 % off in one step,
   which is 0.02 % of the peak voltage. With a pivot epsilon of 1e-10 it was 0.01 % off.
-- Do not use the electric field energy of the A-V solver from a cuDSS run. In seven models it was 1.07 to 179 times the
-  value from MUMPS, and 631 times in a flyback transformer with `cuDSS Precision = auto`. The accuracy check does not
-  notice this. The value was still less than 1e-5 of the magnetic energy, and all other results at the last time step
-  agreed with MUMPS to within 1e-4.
+- Do not use the electric field in regions without conductivity (air, insulation), or the electric field energy, of the
+  A-V solver from a cuDSS run. Without a gauge the equations do not determine them, so the values from MUMPS are no
+  reference either. At the last time step the energy was 1.07 to 179 times the value from MUMPS in seven models, and 631
+  times in a flyback transformer with `cuDSS Precision = auto`. The accuracy check does not notice this. The energy was
+  less than 1e-5 of the magnetic energy there, but up to 2 % of it in a switching step of the flyback transformer. All
+  other results at the last time step agreed with MUMPS to within 1e-4.
+- In a transient flyback transformer and a transient dual active bridge, the nonlinear iteration did not reach its
+  tolerance in some time steps, and the log has a warning. This was so in 6 of 42 cuDSS runs, but not with MUMPS or with
+  the two settings in the next point. In the flyback transformer, more iterations did not help.
 - `cuDSS Pivot Epsilon = 1e-10` together with `Mumps Refinement Tolerance = 1e-9` makes the transient flyback faster (about
   106 instead of 153 linear systems) and its voltages more accurate (0.004 % instead of 0.04 % off). Compare with MUMPS
   before you use this elsewhere: in a transient planar transformer it gave voltages up to 32 % off without a warning.
 - Single precision is not accurate enough for harmonic models with eddy currents. `auto` uses double there. It was not
   tested together with the hybrid memory mode on a complete model, and the multi-GPU mode ignores it.
-- A matrix declared as positive definite has to be symmetric. If it is not, the solution is wrong and the accuracy
-  check does not notice it.
 - Built only with `COMPILE_CUDSS_COMMLAYER=FALSE`, as in the build steps below. The default, `TRUE`, also
   builds the multi-GPU communication layer. It needs a CUDA compiler and is untested.
 - The matrix and its factors have to fit in the memory of one GPU, or in RAM with the hybrid memory mode.
@@ -230,7 +237,7 @@ solved with 8.7 GB usable.
 - `Mumps Regularize Nodal Dofs = False` is not supported with cuDSS.
 - 1501 of 1507 regression tests pass, including all cuDSS and MUMPS tests. This counts a full run on Windows and a
   rerun of 4 circuit and eddy current tests whose files were corrected after it. After the GMRES corrections were
-  added, only the tests of the direct solvers were run again. All 38 pass. The other 6 are mesh partitioning
+  added, only the tests of the direct solvers were run again. All 40 pass. The other 6 are mesh partitioning
   tests. They also fail without the solver changes: METIS uses the random numbers of the C library, so on Windows it
   splits the mesh differently from the reference values.
 - cuDSS is proprietary NVIDIA software. Check its licence against the GPL before you distribute a build.
