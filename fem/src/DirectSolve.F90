@@ -784,7 +784,7 @@ CONTAINS
   IF ( ListGetLogical( Solver % Values, 'Mumps Drop Zeros', Found ) ) DropZeros = 1
   ! Smaller pivots are replaced, and the refinement corrects for it. 0 keeps the default of cuDSS.
   PivEps = ListGetConstReal( Solver % Values, 'cuDSS Pivot Epsilon', Found )
-  IF ( .NOT. Found ) PivEps = 1.0e-10_dp
+  IF ( .NOT. Found ) PivEps = 1.0e-8_dp
   ! Hybrid memory mode, which keeps part of the factors in host memory: by default (-1) only when the
   ! system does not fit into the GPU. The keyword forces it on or off. The limit is the GPU memory in
   ! GB that cuDSS may use, by default 90 % of what is free.

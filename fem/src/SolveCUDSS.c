@@ -175,7 +175,7 @@ static int cudss_ok(cudssStatus_t st, const char *what)
 static double cudss_regul = 0.0;      /* shift |a_ii|*regul on the diagonal, as with MUMPS */
 static int    cudss_refine_max = 50;
 static double cudss_refine_tol = 1.0e-15;
-static double cudss_pivot_eps = 1.0e-10;
+static double cudss_pivot_eps = 1.0e-8;
 static int    cudss_drop = 0;         /* leave out off-diagonal entries that are exactly zero */
 
 /* The last freed gathered context. Elmer rebuilds a constrained matrix in every nonlinear
