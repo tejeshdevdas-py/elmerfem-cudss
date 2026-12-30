@@ -736,14 +736,6 @@ static int cudss_solve_once(ElmerCUDSS *ctx, int n, void *x, const void *b)
     return 0;
   }
 
-  /* Guards against a real/complex mix-up: the complex path must hand us the
-   * complex row count n, not Elmer's 2n real row count. */
-  if (n != ctx->n) {
-    fprintf(stderr, "CUDSS_SolveSystem: solve called with n=%d but the "
-                    "factorization is of order %d\n", n, ctx->n);
-    return 0;
-  }
-
   w = ctx->is_complex ? 2 : 1;
   m = (size_t)n * w;
   if (ctx->single) {                       /* S b, with a largest entry of 1 */
@@ -1089,6 +1081,13 @@ static int cudss_solve_checked(ElmerCUDSS *ctx, int n, double *x, const double *
   int ok;
   double t0;
 
+  /* Factors that were kept can be of another order: a real system of order 2n and a complex one of order n have the
+   * same number of unknowns. Everything below takes n for the order of the matrix. */
+  if (ctx && n != ctx->n) {
+    fprintf(stderr, "CUDSS_SolveSystem: solve called with n=%d but the "
+                    "factorization is of order %d\n", n, ctx->n);
+    return 0;
+  }
   if (!ctx || !ctx->single) return cudss_solve_refined(ctx, n, x, b);
   ok = cudss_solve_single(ctx, n, x, b);
   if (ok == 1) return ok;
