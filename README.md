@@ -49,8 +49,9 @@ serves all processes.
 | **Parallel cuDSS runs** | Designed for one GPU per process | One GPU in total: the matrix is gathered on the first process |
 | **A-V systems without a gauge** | No regularization with cuDSS | Diagonal regularization, then GMRES corrections on the original matrix |
 | **Inaccurate solution** | The run continues | The run stops with an error |
+| **Single precision** | Not available | Optional: factors in 32-bit, corrected in 64-bit, with a switch back to double |
 | **Exact zeros in the matrix** | Sent to the GPU | Left out with `Mumps Drop Zeros` |
-| **Nonlinear iterations** | New analysis when the matrix is rebuilt | In parallel runs, analysis reused while the sparsity pattern stays the same |
+| **Nonlinear iterations** | New analysis when the matrix is rebuilt | In parallel runs, analysis reused while the sparsity pattern and the number of processes stay the same |
 | **Models too large for the GPU** | The run stops | Switches by itself to a hybrid mode that keeps part of the factors in normal RAM |
 | **Analysis on the CPU** | Threading not set up | Several threads, if the cuDSS threading library is available |
 | **Build** | Needs the CUDA toolkit package | Needs it only for the multi-GPU communication layer |
@@ -94,7 +95,8 @@ Time for the complete run in seconds, with 4 processes. Median of 3 runs.
 - **When it helps:** large models that need a direct solver. Where the iterative solver converges
   well, it is as fast or faster.
 - **Accuracy:** see [Accuracy](#accuracy).
-- **Precision:** double (64-bit) for all three solvers. The cuDSS interface has no single-precision mode.
+- **Precision:** double (64-bit) for all three solvers in this table. cuDSS can also factorize in
+  [single precision](#single-precision).
 - **Cost of the accuracy:** the flyback transformer took 49.7 s with cuDSS before the GMRES corrections. The other
   times changed by up to 8 %.
 - **GPU memory:** the largest model used about 6.5 GB.
@@ -150,6 +152,40 @@ cuDSS reads four MUMPS keywords and ignores the others: the two above, `Mumps Re
 | `ELMER_CUDSS_THREADS` | Number of those threads. Default: the number of processes |
 | `ELMER_CUDSS_MGMN` | Set it to use the multi-GPU mode, with one GPU per process |
 
+### Single precision
+
+cuDSS can factorize in single precision (32-bit), which is faster and needs less GPU memory. The solver then corrects
+the solution with GMRES in double precision. If it does not get accurate enough, that solver goes back to double
+precision for the rest of the run, and the log says so.
+
+| Setting | Effect |
+|---|---|
+| `cuDSS Precision = double` | Always double. This is the default |
+| `cuDSS Precision = auto` | Single for static and transient models, double for harmonic ones. A complex matrix without imaginary parts counts as static |
+| `cuDSS Precision = single` | Start in single for all models |
+| `cuDSS Single Regularization = Real 1e-6` | Diagonal regularization of the single-precision factors |
+| `cuDSS Single Pivot Epsilon = Real 1e-7` | Pivot epsilon of the single-precision factors |
+| `cuDSS Single Max Iterations = Integer 50` | Number of solves with the single-precision factors before the solver goes back to double |
+
+The last three show the default values. Time in cuDSS (factorization and solve) in seconds, 4 processes, one run each:
+
+| Model | Elements | Double | Single | Solves in single |
+|---|--:|--:|--:|---|
+| Differential mode choke, static | 161,000 | 7.1 | **2.5** | All |
+| Soft magnetic core, static, nonlinear | 37,000 | 3.1 | **1.9** | All |
+| Solenoid actuator, transient, nonlinear | 44,000 | 7.9 | **4.1** | All |
+| Busbars, transient | 94,000 | 30.0 | **13.2** | All |
+| Planar transformer, transient | 91,000 | 16.3 | **9.6** | 40 of 41 |
+| Large planar transformer, transient | 254,000 | 87.3 | **48.9** | 21 of 26 |
+| Homogenized winding, static | 240,000 | **14.4** | 17.1 | 1 of 3 |
+| Dual active bridge, transient | 134,000 | 203 | 186 | 1 of 151 |
+
+- **Complete run:** it gains less, because most of its time is spent outside cuDSS.
+- **Early switch to double:** single precision gains nothing. The dual active bridge times differ only by scatter.
+- **Accuracy:** currents, energies and losses agree with double precision to within 2e-5 of the peak value. Voltages agree
+  to within 3e-4, except in a flyback transformer (0.14 %) and in the dual active bridge (0.27 %, where two runs in
+  double differ by 0.84 %).
+
 ### Models that do not fit in GPU memory
 
 This is automatic. After the analysis, cuDSS reports how much GPU memory the model needs. If that is more
@@ -175,6 +211,11 @@ solved with 8.7 GB usable.
   that step (15 % with a pivot epsilon of 1e-10). The accuracy check does not notice this.
 - Voltages close to zero at a switching step: in a transient planar transformer they were up to 2 % off in one step,
   which is 0.02 % of the peak voltage. With a pivot epsilon of 1e-10 it was 0.01 % off.
+- `cuDSS Pivot Epsilon = 1e-10` together with `Mumps Refinement Tolerance = 1e-9` makes the transient flyback faster (about
+  106 instead of 153 linear systems) and its voltages more accurate (0.004 % instead of 0.04 % off). Compare with MUMPS
+  before you use this elsewhere: in a transient planar transformer it gave voltages up to 32 % off without a warning.
+- Single precision is not accurate enough for harmonic models with eddy currents. `auto` uses double there. It was not
+  tested together with the hybrid memory mode on a complete model, and the multi-GPU mode ignores it.
 - A matrix declared as positive definite has to be symmetric. If it is not, the solution is wrong and the accuracy
   check does not notice it.
 - Built only with `COMPILE_CUDSS_COMMLAYER=FALSE`, as in the build steps below. The default, `TRUE`, also
@@ -184,7 +225,7 @@ solved with 8.7 GB usable.
 - `Mumps Regularize Nodal Dofs = False` is not supported with cuDSS.
 - 1501 of 1507 regression tests pass, including all cuDSS and MUMPS tests. This counts a full run on Windows and a
   rerun of 4 circuit and eddy current tests whose files were corrected after it. After the GMRES corrections were
-  added, only the 36 tests of the direct solvers were run again, and all pass. The other 6 are mesh partitioning
+  added, only the tests of the direct solvers were run again. All 37 pass. The other 6 are mesh partitioning
   tests. They also fail without the solver changes: METIS uses the random numbers of the C library, so on Windows it
   splits the mesh differently from the reference values.
 - cuDSS is proprietary NVIDIA software. Check its licence against the GPL before you distribute a build.
