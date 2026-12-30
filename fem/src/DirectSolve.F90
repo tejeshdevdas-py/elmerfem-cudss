@@ -741,6 +741,12 @@ CONTAINS
         INTEGER :: maxit, dropzeros, hybrid
      END SUBROUTINE cudss_options
 
+     SUBROUTINE cudss_precision(mode,regul,piveps,maxit,solverid,iscomplex) BIND(c,NAME="cudss_precision")
+        USE Types
+        REAL(KIND=dp) :: regul, piveps
+        INTEGER :: mode, maxit, solverid, iscomplex
+     END SUBROUTINE cudss_precision
+
      SUBROUTINE cudss_ffree(cudss) BIND(c,NAME="cudss_ffree")
         USE Types
         INTEGER(KIND=AddrInt) :: cudss
@@ -756,8 +762,9 @@ CONTAINS
   REAL(KIND=dp), ALLOCATABLE, TARGET :: TVals(:)
   INTEGER, ALLOCATABLE :: ZRows(:), ZCols(:)
   COMPLEX(KIND=dp), ALLOCATABLE :: ZVals(:), zb(:), zx(:)
-  REAL(KIND=dp) :: Regul, RefTol, DevLimit, PivEps
-  INTEGER :: RefMax, DropZeros, Hybrid
+  REAL(KIND=dp) :: Regul, RefTol, DevLimit, PivEps, SingleRegul, SinglePivEps
+  INTEGER :: RefMax, DropZeros, Hybrid, PrecMode, SingleMax, IsComplex
+  CHARACTER(:), ALLOCATABLE :: PrecName
 
   IF ( PRESENT(Free_Fact) ) THEN
     IF ( Free_Fact ) THEN
@@ -778,7 +785,8 @@ CONTAINS
   IF ( .NOT. Found ) RefMax = 50
   RefTol = ListGetConstReal( Solver % Values, 'Mumps Refinement Tolerance', Found )
   ! As with MUMPS the refinement runs until it no longer helps: stopping at the size of the
-  ! regularization leaves its error in the field energy (3e-5 for a small toroid).
+  ! regularization leaves its error in the field energy (3e-5 for a small toroid). Do not stop at 1e-9: in a
+  ! transient planar transformer that left voltages 30 % off, with scaled residuals of 6e-11 to 6e-10.
   IF ( .NOT. Found ) RefTol = 1.0e-15_dp
   DropZeros = 0
   IF ( ListGetLogical( Solver % Values, 'Mumps Drop Zeros', Found ) ) DropZeros = 1
@@ -801,6 +809,39 @@ CONTAINS
   IF ( Found .AND. Hybrid == 0 ) &
       CALL Warn('CUDSS_SolveSystem','"cuDSS Device Memory Limit" has no effect with "cuDSS Hybrid Memory = False"')
   CALL cudss_options( Regul, RefMax, RefTol, DropZeros, Hybrid, DevLimit, PivEps )
+
+  ! Factors in single precision need less GPU memory and time. The solution is still corrected in double
+  ! precision, and a solver whose solution misses the accuracy limits that way goes on with double factors.
+  PrecMode = 0
+  PrecName = ListGetString( Solver % Values, 'cuDSS Precision', Found )
+  IF ( Found ) THEN
+    SELECT CASE( PrecName )
+    CASE( 'double' )
+      PrecMode = 0
+    CASE( 'single' )
+      PrecMode = 1
+    CASE( 'auto' )      ! double for a complex system, unless its complex matrix has no imaginary parts; otherwise single
+      PrecMode = 2
+    CASE DEFAULT
+      CALL Fatal('CUDSS_SolveSystem','Unknown "cuDSS Precision": '//TRIM(PrecName)// &
+          '. Use "double", "single" or "auto".')
+    END SELECT
+  END IF
+  SingleRegul = ListGetConstReal( Solver % Values, 'cuDSS Single Regularization', Found )
+  IF ( .NOT. Found ) SingleRegul = 1.0e-6_dp
+  IF ( SingleRegul < 0.0_dp ) &
+      CALL Fatal('CUDSS_SolveSystem','"cuDSS Single Regularization" must not be negative')
+  SinglePivEps = ListGetConstReal( Solver % Values, 'cuDSS Single Pivot Epsilon', Found )
+  IF ( .NOT. Found ) SinglePivEps = 1.0e-7_dp
+  IF ( SinglePivEps <= 0.0_dp ) &
+      CALL Fatal('CUDSS_SolveSystem','"cuDSS Single Pivot Epsilon" must be positive')
+  SingleMax = ListGetInteger( Solver % Values, 'cuDSS Single Max Iterations', Found )
+  IF ( .NOT. Found ) SingleMax = 50
+  IF ( SingleMax < 1 ) &
+      CALL Fatal('CUDSS_SolveSystem','"cuDSS Single Max Iterations" must be positive')
+  IsComplex = 0
+  IF ( A % Complex .OR. A % RealComplex ) IsComplex = 1
+  CALL cudss_precision( PrecMode, SingleRegul, SinglePivEps, SingleMax, Solver % SolverId, IsComplex )
 
   IF ( ParEnv % PEs > 1 ) THEN
 #ifdef HAVE_MPI
@@ -964,6 +1005,7 @@ CONTAINS
 
     DO i=1,A % NumberOfRows,2
       zb(i/2+1) = CMPLX( b(i), b(i+1), KIND=dp )
+      zx(i/2+1) = CMPLX( x(i), x(i+1), KIND=dp )     ! single-precision factors start from it
     END DO
 
     CALL cudss_zsolve( A % Cudss % Handle, n, zx, zb, SolveOk )
@@ -1149,7 +1191,10 @@ CONTAINS
     bsum(1:n) = b(1:n)
     CALL ParallelSumVector( A, bsum )
     DO i=1,n
-      IF ( Owner(i)==1 ) bloc(A % Gorder(i)-gStartLoc) = bsum(i)
+      IF ( Owner(i)==1 ) THEN
+        bloc(A % Gorder(i)-gStartLoc) = bsum(i)
+        xloc(A % Gorder(i)-gStartLoc) = x(i)     ! single-precision factors start from it
+      END IF
     END DO
     DEALLOCATE( bsum )
 
@@ -1322,6 +1367,7 @@ CONTAINS
       IF ( Owner(i)==1 ) THEN
         lc = (A % Gorder(i)+1)/2 - gStartC      ! local complex row
         zbloc(lc) = CMPLX( bsum(i), bsum(i+1), KIND=dp )
+        zxloc(lc) = CMPLX( x(i), x(i+1), KIND=dp )     ! single-precision factors start from it
       END IF
     END DO
     DEALLOCATE( bsum )
