@@ -225,7 +225,7 @@ solved with 8.7 GB usable.
 - `Mumps Regularize Nodal Dofs = False` is not supported with cuDSS.
 - 1501 of 1507 regression tests pass, including all cuDSS and MUMPS tests. This counts a full run on Windows and a
   rerun of 4 circuit and eddy current tests whose files were corrected after it. After the GMRES corrections were
-  added, only the tests of the direct solvers were run again. All 37 pass. The other 6 are mesh partitioning
+  added, only the tests of the direct solvers were run again. All 38 pass. The other 6 are mesh partitioning
   tests. They also fail without the solver changes: METIS uses the random numbers of the C library, so on Windows it
   splits the mesh differently from the reference values.
 - cuDSS is proprietary NVIDIA software. Check its licence against the GPL before you distribute a build.
