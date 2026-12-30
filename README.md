@@ -125,7 +125,8 @@ were also run with MUMPS. Largest relative difference in energies, losses, curre
 | Planar transformer, transient | 4e-4 | Voltages near a switching step. Compared for 13 of 25 steps, with a regularization of 1e-12 for MUMPS. With 1e-10, voltages from MUMPS are up to 18 % off |
 
 The other 12 models agree to within 1e-9 with stored results that were computed with MUMPS. The electric
-energy is left out: in A-V models without a gauge it is not unique.
+energy is left out: in A-V models without a gauge it is not unique. cuDSS can give a much larger value than MUMPS,
+see [Known limits](#known-limits).
 
 ### Use cuDSS in a case
 
@@ -211,6 +212,10 @@ solved with 8.7 GB usable.
   that step (15 % with a pivot epsilon of 1e-10). The accuracy check does not notice this.
 - Voltages close to zero at a switching step: in a transient planar transformer they were up to 2 % off in one step,
   which is 0.02 % of the peak voltage. With a pivot epsilon of 1e-10 it was 0.01 % off.
+- Do not use the electric field energy of the A-V solver from a cuDSS run. In seven models it was 1.07 to 179 times the
+  value from MUMPS, and 631 times in a flyback transformer with `cuDSS Precision = auto`. The accuracy check does not
+  notice this. The value was still less than 1e-5 of the magnetic energy, and all other results at the last time step
+  agreed with MUMPS to within 1e-4.
 - `cuDSS Pivot Epsilon = 1e-10` together with `Mumps Refinement Tolerance = 1e-9` makes the transient flyback faster (about
   106 instead of 153 linear systems) and its voltages more accurate (0.004 % instead of 0.04 % off). Compare with MUMPS
   before you use this elsewhere: in a transient planar transformer it gave voltages up to 32 % off without a warning.
