@@ -1150,6 +1150,17 @@ void FC_FUNC_(cudss_zsolve,CUDSS_ZSOLVE)(ElmerCUDSS **handle, int *n, double *x,
   *status = cudss_solve_impl(*handle, *n, x, b);
 }
 
+/* A solver that is not active on all processes gets a new communicator each time it is activated, and the old one is
+ * freed. Factors that were kept have to use the new one. */
+void FC_FUNC_(cudss_set_comm,CUDSS_SET_COMM)(ElmerCUDSS **handle, int *fcomm)
+{
+#ifdef HAVE_MPI
+  if (*handle && (*handle)->gathered) (*handle)->comm = MPI_Comm_f2c(*fcomm);
+#else
+  (void)handle; (void)fcomm;
+#endif
+}
+
 void FC_FUNC_(cudss_ffree,CUDSS_FFREE)(ElmerCUDSS **handle)
 {
   if (*handle && (*handle)->gathered) {
@@ -1353,7 +1364,8 @@ static int cudss_dfactorize_gathered(ElmerCUDSS **ctxp, int nglob, int nloc, int
     cnt = (int *)malloc(size * sizeof(int)); dsp = (int *)malloc(size * sizeof(int)); fr = (int *)malloc(size * sizeof(int));
     zc = (int *)malloc(size * sizeof(int)); zd = (int *)malloc(size * sizeof(int));
     vc = (int *)malloc(size * sizeof(int)); vd = (int *)malloc(size * sizeof(int));
-  }
+  } else if (cudss_cached)
+    cudss_release_factors(cudss_cached);         /* this rank was the first one of another solver: free the GPU for rank 0 */
   MPI_Gather(&nloc, 1, MPI_INT, cnt, 1, MPI_INT, 0, comm);
   MPI_Gather(&nnzloc, 1, MPI_INT, zc, 1, MPI_INT, 0, comm);
   MPI_Gather(&first_row, 1, MPI_INT, fr, 1, MPI_INT, 0, comm);

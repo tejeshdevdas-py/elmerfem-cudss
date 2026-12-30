@@ -1122,6 +1122,12 @@ CONTAINS
         INTEGER :: n, status
         INTEGER(KIND=AddrInt) :: cudss
       END SUBROUTINE cudss_fsolve
+
+      SUBROUTINE cudss_set_comm(cudss, fcomm) BIND(c,NAME="cudss_set_comm")
+        USE Types
+        INTEGER(KIND=AddrInt) :: cudss
+        INTEGER :: fcomm
+      END SUBROUTINE cudss_set_comm
     END INTERFACE
 
     LOGICAL :: Factorize, Found
@@ -1198,6 +1204,7 @@ CONTAINS
     END DO
     DEALLOCATE( bsum )
 
+    CALL cudss_set_comm( A % Cudss % Handle, A % Comm )
     CALL cudss_fsolve( A % Cudss % Handle, nOwnLoc, xloc, bloc, SolveOk )
     IF ( SolveOk == 0 ) &
         CALL Fatal('CUDSS_SolveSystem','distributed cuDSS solve failed.')
@@ -1272,6 +1279,12 @@ CONTAINS
         INTEGER :: n, status
         INTEGER(KIND=AddrInt) :: cudss
       END SUBROUTINE cudss_zsolve
+
+      SUBROUTINE cudss_set_comm(cudss, fcomm) BIND(c,NAME="cudss_set_comm")
+        USE Types
+        INTEGER(KIND=AddrInt) :: cudss
+        INTEGER :: fcomm
+      END SUBROUTINE cudss_set_comm
     END INTERFACE
 
     LOGICAL :: Factorize, Found
@@ -1372,6 +1385,7 @@ CONTAINS
     END DO
     DEALLOCATE( bsum )
 
+    CALL cudss_set_comm( A % Cudss % Handle, A % Comm )
     CALL cudss_zsolve( A % Cudss % Handle, nOwnC, zxloc, zbloc, SolveOk )
     IF ( SolveOk == 0 ) &
         CALL Fatal('CUDSS_SolveSystem','distributed complex cuDSS solve failed.')
@@ -1539,7 +1553,7 @@ CONTAINS
 #  endif
     INTEGER, POINTER :: nb(:)
     INTEGER :: PEs, me, n, i, j, k, tgt, ierr, nsend, nrecv, lr, p, q, lo, hi, col, ndist
-    INTEGER, ALLOCATABLE :: scnt(:), sdsp(:), rcnt(:), rdsp(:), pos(:)
+    INTEGER, ALLOCATABLE :: scnt(:), sdsp(:), rcnt(:), rdsp(:), pos(:), WorldRank(:), CommRank(:)
     INTEGER, ALLOCATABLE :: sGrow(:), sGcol(:), rGrow(:), rGcol(:)
     REAL(KIND=dp), ALLOCATABLE :: sVal(:), rVal(:)
     INTEGER, ALLOCATABLE :: cnt(:), stageRow(:), stageCol(:)
@@ -1548,7 +1562,17 @@ CONTAINS
     LOGICAL, ALLOCATABLE :: Keep(:)
 !------------------------------------------------------------------------------
     n   = A % NumberOfRows
-    PEs = ParEnv % PEs
+
+    ! A solver that is not active on all processes has a communicator of its own. The
+    ! neighbour lists hold ranks of ELMER_COMM_WORLD, the calls below need those of A % Comm.
+    CALL MPI_COMM_SIZE( A % Comm, PEs, ierr )
+    CALL MPI_COMM_RANK( A % Comm, me, ierr )
+    ALLOCATE( WorldRank(0:PEs-1), CommRank(0:ParEnv % PEs-1) )
+    CALL MPI_ALLGATHER( ParEnv % MyPE, 1, MPI_INTEGER, WorldRank, 1, MPI_INTEGER, A % Comm, ierr )
+    CommRank = -1
+    DO i=0,PEs-1
+      CommRank(WorldRank(i)) = i
+    END DO
 
     ! 'Mumps Drop Zeros': exact zeros are not sent at all (complex entries as whole pairs).
     ALLOCATE( Keep(A % Rows(n+1)-1) )
@@ -1567,8 +1591,6 @@ CONTAINS
         END IF
       END DO
     END IF
-    me  = ParEnv % MyPE
-
     ALLOCATE( scnt(PEs), sdsp(PEs), rcnt(PEs), rdsp(PEs), pos(PEs) )
 
     ! Count entries bound for each row's owner (owned rows -> self).
@@ -1578,7 +1600,9 @@ CONTAINS
         tgt = me
       ELSE
         nb => A % ParallelInfo % NeighbourList(i) % Neighbours
-        tgt = nb(1)
+        tgt = CommRank(nb(1))
+        IF ( tgt < 0 ) CALL Fatal('CUDSS_AssembleOwnedRowsR', &
+            'The owner of a shared row does not take part in the solution.')
       END IF
       scnt(tgt+1) = scnt(tgt+1) + COUNT( Keep(A % Rows(i):A % Rows(i+1)-1) )
     END DO
@@ -1597,7 +1621,7 @@ CONTAINS
         tgt = me
       ELSE
         nb => A % ParallelInfo % NeighbourList(i) % Neighbours
-        tgt = nb(1)
+        tgt = CommRank(nb(1))
       END IF
       DO j=A % Rows(i), A % Rows(i+1)-1
         IF ( .NOT. Keep(j) ) CYCLE
