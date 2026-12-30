@@ -909,6 +909,16 @@ CONTAINS
       END IF
     END IF
 
+    ! Only one triangle is used then. The boundary conditions make the matrix unsymmetric unless
+    ! "Linear System Symmetric" is on, and so does row equilibration.
+    IF ( mtype == 2 .AND. .NOT. A % Complex ) THEN
+      IF ( .NOT. CUDSS_IsSymmetric( A ) ) THEN
+        CALL Warn('CUDSS_SolveSystem', 'The matrix is declared as positive definite, but it is not '// &
+            'symmetric: treating it as general. "Linear System Symmetric = True" may help.')
+        mtype = 0
+      END IF
+    END IF
+
     ! Complex systems always use the general matrix type (same as MUMPS).
     ! Factorization for Hermitian matrices could be implemented. Complex
     ! symmetric systems would be more complicated. Check cuDSS data types.
@@ -1043,6 +1053,35 @@ CONTAINS
 
 #ifdef HAVE_CUDSS
 !------------------------------------------------------------------------------
+!> Is a real matrix symmetric, up to rounding? An entry without a counterpart counts as one with zero.
+!------------------------------------------------------------------------------
+  FUNCTION CUDSS_IsSymmetric( A ) RESULT ( Symmetric )
+!------------------------------------------------------------------------------
+    TYPE(Matrix_t) :: A
+    LOGICAL :: Symmetric
+    INTEGER :: i, j, k, p
+    REAL(KIND=dp) :: v
+!------------------------------------------------------------------------------
+    Symmetric = .FALSE.
+    IF ( ANY( A % Diag(1:A % NumberOfRows) == 0 ) ) RETURN    ! no entry on the diagonal
+    DO i=1,A % NumberOfRows
+      DO j=A % Rows(i), A % Rows(i+1)-1
+        k = A % Cols(j)
+        IF ( k == i ) CYCLE
+        p = CRS_Search( A % Rows(k+1)-A % Rows(k), A % Cols(A % Rows(k):A % Rows(k+1)-1), i )
+        v = 0.0_dp
+        IF ( p > 0 ) v = A % Values(A % Rows(k)+p-1)
+        IF ( ABS(A % Values(j)-v) > 1.0e-12_dp * SQRT(ABS(A % Values(A % Diag(i)))) * &
+            SQRT(ABS(A % Values(A % Diag(k)))) ) RETURN
+      END DO
+    END DO
+    Symmetric = .TRUE.
+!------------------------------------------------------------------------------
+  END FUNCTION CUDSS_IsSymmetric
+!------------------------------------------------------------------------------
+
+
+!------------------------------------------------------------------------------
 !> Stop when the residual of a cuDSS solution stays large (status 2 of cudss_solve_refined).
 !> "Linear System Abort Not Converged = False" and "Global Abort Not Converged = False" turn
 !> this into a warning, as for the iterative solvers.
@@ -1053,7 +1092,8 @@ CONTAINS
     INTEGER :: Status
     LOGICAL :: Abort, GlobalAbort, Fallback, Found
     CHARACTER(*), PARAMETER :: Msg = 'NOT CONVERGED: the cuDSS solution is not accurate, see the '// &
-        'residuals in the "CUDSS: refinement" line. Try "Linear System Direct Method = MUMPS".'
+        'residuals in the "CUDSS: refinement" line. Check the boundary conditions, or try '// &
+        '"Linear System Direct Method = MUMPS".'
 
     IF ( Status /= 2 ) RETURN
     ! As a preconditioner an approximate solution is enough
