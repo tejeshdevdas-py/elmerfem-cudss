@@ -222,6 +222,8 @@ solved with 8.7 GB usable.
   times in a flyback transformer with `cuDSS Precision = auto`. The accuracy check does not notice this. The energy was
   less than 1e-5 of the magnetic energy there, but up to 2 % of it in a switching step of the flyback transformer. All
   other results at the last time step agreed with MUMPS to within 1e-4.
+  This does not apply to high-frequency models with `Electrodynamics Model = Logical True`, because their equations
+  include the permittivity. In two inductor models of this kind, TRAFOLO found the energy within 1e-5 of MUMPS.
 - In a transient flyback transformer and a transient dual active bridge, the nonlinear iteration did not reach its
   tolerance in some time steps, and the log has a warning. This was so in 6 of 42 cuDSS runs, but not with MUMPS or with
   the two settings in the next point. In the flyback transformer, more iterations did not help.
