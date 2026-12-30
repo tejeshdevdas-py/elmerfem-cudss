@@ -83,12 +83,12 @@ Time for the complete run in seconds, with 4 processes. Median of 3 runs.
 
 | Model | Elements | Iterative | MUMPS | cuDSS |
 |---|--:|--:|--:|--:|
-| Two-limb inductor, harmonic | 335,000 | – | 209.9 | **132.0** |
-| Differential mode choke, harmonic | 161,000 | **13.9** | 24.0 | 15.9 |
-| Foil winding with busbars, harmonic | 123,000 | – | 20.5 | **18.0** |
-| Planar inductor, harmonic | 92,000 | – | 7.8 | **6.6** |
-| Three-phase inductor, harmonic, nonlinear | 50,000 | **22.0** | 33.6 | 24.7 |
-| Flyback transformer, transient | 31,000 | **50.0** | 157.8 | 99.9 |
+| Two-limb inductor, harmonic | 335,000 | – | 209.9 | **130.9** |
+| Differential mode choke, harmonic | 161,000 | **13.9** | 24.0 | 15.6 |
+| Foil winding with busbars, harmonic | 123,000 | – | 20.5 | **18.5** |
+| Planar inductor, harmonic | 92,000 | – | 7.8 | **6.5** |
+| Three-phase inductor, harmonic, nonlinear | 50,000 | **22.0** | 33.6 | 24.8 |
+| Flyback transformer, transient | 31,000 | **50.0** | 157.8 | 60.1 |
 | Toroidal inductor, harmonic | 15,000 | **1.2** | 1.6 | 1.6 |
 
 - **When it helps:** large models that need a direct solver. Where the iterative solver converges
@@ -96,7 +96,7 @@ Time for the complete run in seconds, with 4 processes. Median of 3 runs.
 - **Accuracy:** see [Accuracy](#accuracy).
 - **Precision:** double (64-bit) for all three solvers. The cuDSS interface has no single-precision mode.
 - **Cost of the accuracy:** the flyback transformer took 49.7 s with cuDSS before the GMRES corrections. The other
-  times changed by less than 8 %.
+  times changed by up to 8 %.
 - **GPU memory:** the largest model used about 6.5 GB.
 - **Not firm:** the foil winding, where the MUMPS and cuDSS times overlap from run to run.
 
@@ -117,11 +117,10 @@ were also run with MUMPS. Largest relative difference in energies, losses, curre
 
 | Models | Difference | |
 |---|--:|---|
-| 16 models | 1.3e-7 | Harmonic and transient |
-| Autotransformer, harmonic | 1e-5 | |
-| Dual active bridge, transient | 1e-5 | Except one switching step, see [Known limits](#known-limits) |
-| Flyback transformer, transient | 2.4e-4 | Voltages near two switching steps. Energies and losses: 3e-6 |
-| Planar transformer, transient | 3e-6 | Compared for 13 of 25 steps, with a regularization of 1e-12 for MUMPS. With 1e-10, voltages from MUMPS are up to 18 % off |
+| 17 models | 4e-7 | Harmonic and transient |
+| Dual active bridge, transient | 2e-5 | Except one switching step, see [Known limits](#known-limits) |
+| Flyback transformer, transient | 5e-4 | Voltages near two switching steps. Energies and losses: 6e-6 |
+| Planar transformer, transient | 4e-4 | Voltages near a switching step. Compared for 13 of 25 steps, with a regularization of 1e-12 for MUMPS. With 1e-10, voltages from MUMPS are up to 18 % off |
 
 The other 12 models agree to within 1e-9 with stored results that were computed with MUMPS. The electric
 energy is left out: in A-V models without a gauge it is not unique.
@@ -142,7 +141,7 @@ cuDSS reads four MUMPS keywords and ignores the others: the two above, `Mumps Re
 
 | Optional setting | Effect |
 |---|---|
-| `cuDSS Pivot Epsilon = Real 1e-10` | Size below which cuDSS replaces a pivot, relative to the matrix. This is the default; 0 uses cuDSS's own |
+| `cuDSS Pivot Epsilon = Real 1e-8` | Size below which cuDSS replaces a pivot, relative to the matrix. This is the default; 0 uses cuDSS's own. 1e-10 gives more accurate voltages at switching steps, but some transient models then take longer |
 | `Linear System Abort Not Converged = Logical False` | Only warn when the solution is not accurate |
 
 | Environment variable | Effect |
@@ -172,8 +171,10 @@ solved with 8.7 GB usable.
 
 - Tested on Windows with one GPU. Linux, macOS and the multi-GPU mode are untested with these changes.
 - The multi-GPU mode does not correct the solution or check its accuracy.
-- Very short time steps: in a dual active bridge with a switching step of 1e-12 s, voltages were up to 15 % off in
-  that step. The accuracy check does not notice this.
+- Very short time steps: in a dual active bridge with a switching step of 1e-12 s, voltages were up to 60 % off in
+  that step (15 % with a pivot epsilon of 1e-10). The accuracy check does not notice this.
+- Voltages close to zero at a switching step: in a transient planar transformer they were up to 2 % off in one step,
+  which is 0.02 % of the peak voltage. With a pivot epsilon of 1e-10 it was 0.01 % off.
 - A matrix declared as positive definite has to be symmetric. If it is not, the solution is wrong and the accuracy
   check does not notice it.
 - Built only with `COMPILE_CUDSS_COMMLAYER=FALSE`, as in the build steps below. The default, `TRUE`, also
