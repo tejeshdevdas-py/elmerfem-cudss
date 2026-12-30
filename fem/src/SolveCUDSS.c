@@ -1399,7 +1399,8 @@ static int cudss_dfactorize_gathered(ElmerCUDSS **ctxp, int nglob, int nloc, int
     if (cudss_drop) cudss_drop_zeros(nglob, gr, gc, gv, w);
 
     single = cudss_want_single(is_complex, gr[nglob] - 1, gv);
-    if (ctx->data && ctx->single == single && ctx->hybrid_opt == cudss_hybrid && ctx->dev_limit == cudss_dev_limit && ctx->n == nglob && ctx->is_complex == is_complex && ctx->h_rows[nglob] == gr[nglob] - 1) {
+    /* cnt and dsp fit only if this rank was also the first one of as many in the last call */
+    if (ctx->data && ctx->rank == 0 && ctx->size == size && ctx->single == single && ctx->hybrid_opt == cudss_hybrid && ctx->dev_limit == cudss_dev_limit && ctx->n == nglob && ctx->is_complex == is_complex && ctx->h_rows[nglob] == gr[nglob] - 1) {
       int same = 1;
       for (i = 0; same && i <= nglob; i++) same = ctx->h_rows[i] == gr[i] - 1;
       for (k = 0; same && k < gr[nglob] - 1; k++) same = ctx->h_cols[k] == gc[k] - 1;
